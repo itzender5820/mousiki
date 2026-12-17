@@ -1,2 +1,9 @@
 build/
 .DS_Store
+dist/
+packaging/.cache/
+packaging/linux/.deb-ctrl/
+packaging/linux/.deb-stage/
+packaging/linux/.deb-work/
+packaging/linux/.rpm-stage/
+packaging/linux/.rpm-topdir/

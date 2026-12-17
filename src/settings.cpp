@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "home_dir.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -334,15 +335,13 @@ void apply_default_hotkeys(Settings& s) {
 // =====================================================================
 
 fs::path config_path() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
+    fs::path base = home_dir();
     return base / ".config" / "mousiki" / "config.txt";
 }
 
 // Legacy path for migration
 static fs::path legacy_settings_path() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
+    fs::path base = home_dir();
     return base / ".config" / "mousiki" / "settings.txt";
 }
 
@@ -667,8 +666,7 @@ static Settings load_from_config(const fs::path& path) {
             std::string path = trim(unquote(value));
             if (!path.empty()) {
                 if (path[0] == '~') {
-                    const char* home = std::getenv("HOME");
-                    if (home) path = std::string(home) + path.substr(1);
+                    path = home_dir().string() + path.substr(1);
                 }
                 s.local_music_paths.push_back(path);
             }

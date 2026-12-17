@@ -44,7 +44,30 @@ h spectrum visualizers, synced lyrics, and online streaming, all without leaving
 ## 🚀 Supported Platforms
 
 - **Native Support:** **Linux**, **macOS**, and **Android (Termux)**.
-- **Unverified Support:** *Windows WSL*. (Support for Windows is currently not verified because I don't have the hardware access needed to test and debug on that operating system. If you try it out and get it working, feel free to contribute!)
+- **Windows:** via **WSL** (Windows Subsystem for Linux) -- one double-clickable installer sets everything up for you (see below). Native Windows is not supported (the app is built on POSIX terminal/process APIs); the WSL route is the officially supported one and needs no tuning.
+
+## 📦 Install (no terminal needed)
+
+Grab the latest release for your system from the
+[Releases page](https://github.com/Basheer-io/mousiki/releases), double-click, done.
+Everywhere, the app then lives in your **Start menu / Launchpad / app menu** as
+"Mousiki" -- clicking it opens a terminal window and starts the player.
+
+| System | Download | How to install |
+| :--- | :--- | :--- |
+| **Windows** (10/11) | `mousiki-installer.exe` | Run it (no admin needed). First launch does a one-time ~40 MB setup inside WSL automatically; if WSL isn't installed yet it opens the official guide for you. Portable alternative: `mousiki-windows.zip` (just `Mousiki.bat` inside). Full guide: `packaging/windows/README-WINDOWS.txt` |
+| **macOS** | `Mousiki-macos-*.zip` | Unzip, drag `Mousiki.app` to Applications. First launch: right-click → Open (the app isn't notarized yet). Needs [Homebrew](https://brew.sh) ffmpeg once: `brew install ffmpeg` |
+| **Ubuntu / Debian / Mint / Pop!_OS** | `mousiki_*_amd64.deb` | Double-click → Software Install, or `sudo apt install ./mousiki_*.deb`. Bundles yt-dlp; pulls ffmpeg automatically |
+| **Fedora / RHEL / Alma** | `mousiki-*.rpm` | Double-click in GNOME Software, or `sudo dnf install ./mousiki-*.rpm`. Bundles yt-dlp; pulls ffmpeg automatically |
+| **Any other Linux** (Arch, Void, …) | `packaging/linux/install.sh` (in this repo) | `bash packaging/linux/install.sh` -- per-user install into `~/.local`, no sudo, no package manager |
+
+The `.deb`/`.rpm`/`install.sh` all ship the same tree: the player in `PATH`,
+a bundled `yt-dlp` where the app looks for it first, a terminal-launching
+`.desktop` entry, and icons. On Windows the `.bat`/installer drives the same
+thing inside WSL (the `.deb` from the release is what gets installed there).
+
+Every release is built automatically by `.github/workflows/release.yml`:
+push a `v*` tag and all five artifacts above are attached to the Release.
 
 ## 🛠️ Getting Started
 <div align="center">

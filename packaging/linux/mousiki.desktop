@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Mousiki
+GenericName=Music Player
+Comment=Terminal music player with streaming, synced lyrics and visualizers
+Exec=mousiki
+Terminal=true
+Icon=mousiki
+Categories=AudioVideo;Audio;Player;
+Keywords=music;player;audio;terminal;spotify;youtube;
+StartupNotify=false

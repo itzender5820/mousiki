@@ -47,6 +47,17 @@ std::string ytdlp_binary() {
         if (fs::exists(p, ec)) return shell_quote(p.string());
     }
 
+    // System package locations: .deb/.rpm installs bundle the standalone
+    // yt-dlp here (downloaded at package-build time, same asset setup.sh
+    // fetches) so packaged installs work out of the box without the user
+    // ever running setup.sh.
+    for (const char* sys : {"/usr/lib/mousiki/bin/yt-dlp",
+                            "/usr/libexec/mousiki/yt-dlp",
+                            "/usr/local/lib/mousiki/bin/yt-dlp"}) {
+        std::error_code ec;
+        if (fs::exists(sys, ec)) return shell_quote(sys);
+    }
+
     return "yt-dlp"; // PATH fallback -- Termux's pkg-installed copy, or a manual install
 }
 
