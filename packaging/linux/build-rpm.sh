@@ -17,6 +17,11 @@ VERSION="$(resolve_version)"
 [ -n "$VERSION" ] || die "could not resolve a version (set VERSION=x.y.z)"
 ARCH="$(uname -m)"
 
+# RPM version tags may not contain hyphens (a '-' is the Name-Version
+# separator). Tags like v1.0-beta.1 would otherwise fail rpmbuild --
+# underscores are legal and read the same.
+RPM_VERSION="$(echo "$VERSION" | tr '-' '_')"
+
 log "version: $VERSION  arch: $ARCH"
 
 STAGE="$HERE/.rpm-stage"
@@ -30,7 +35,7 @@ rpmbuild -bb "$HERE/mousiki.spec" \
     --target "$ARCH" \
     --define "_topdir $TOPDIR" \
     --define "_stagedir $STAGE" \
-    --define "version $VERSION" \
+    --define "version $RPM_VERSION" \
     --define "changelogdate $(date -u '+%a %b %d %Y')"
 
 RPM="$(find "$TOPDIR/RPMS" -name 'mousiki-*.rpm' | head -1)"
