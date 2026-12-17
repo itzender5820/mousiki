@@ -28,6 +28,8 @@
 namespace muisc {
 
 enum class Mode { Browse, Search, Settings, ColorEdit, Console, Cheatsheet, BulkAdd, RetryLyrics };
+
+// Persistent status bar hints (context-sensitive, shown at bottom of screen)
 enum class ListSource { Local, Online };
 
 struct QueueItem {
@@ -457,6 +459,8 @@ private:
     void ensure_visible_row_meta();
     void recompute_waveform_for_current_track();
     std::string render_frame(TerminalIO& term);
+    // Persistent context-sensitive key hints (shown at bottom of screen)
+    std::string status_hint() const;
 
     // --- box drawing helpers (use configured border chars) ---
     std::string box_top(const std::string& label, int total_width, const std::string& border_ansi = "") const;

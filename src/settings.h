@@ -7,6 +7,8 @@
 
 namespace muisc {
 
+enum class KeyScheme { Vim, Arrows, Emacs };
+
 namespace fs = std::filesystem;
 
 // Colors: every field holds a plain decimal ANSI 256-color palette index
@@ -144,6 +146,9 @@ struct Settings {
     std::string autosave_c2;             // empty = falls back to visualizer_color
 
     std::string theme_name = "default";
+
+    // --- key scheme preset ----------------------------------------------
+    KeyScheme key_scheme = KeyScheme::Vim;
 
     // --- local music library paths -------------------------------------
     // Each entry is an absolute path scanned for audio files.

@@ -171,29 +171,59 @@ Restart Mousiki after editing.
 Configurable in `$HOME/.config/mousiki/config.txt`.
 
 ### Search & Playback
-| Action | Keybinding | Description |
-| :--- | :--- | :--- |
-| **Local Search** | `/` | Filter and search local library |
-| **Online Stream Search** | `/s: <query>` | Search and stream music online |
-| **Download Stream** | `y` | Download currently streaming track |
-| **Play / Pause** | `p` (or `ENTER`) | Toggle playback |
-| **Next / Previous Track** | `n` / `b` | Skip between songs |
-| **Seek** | `ARROW_LEFT` / `ARROW_RIGHT` | Seek backward / forward |
-| **Volume** | `1` / `2` | Decrease / Increase volume |
-| **Shuffle / Repeat** | `m` / `r` | Toggle shuffle or repeat mode |
+| Action | Default (Vim) | Arrows Scheme | Emacs Scheme | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| **Local Search** | `/` | `/` | `Ctrl+S` | Filter and search local library |
+| **Online Stream Search** | `/s: <query>` | `/s: <query>` | `Ctrl+S :` | Search and stream music online |
+| **Download Stream** | `y` | `y` | `y` | Download currently streaming track |
+| **Play / Pause** | `p` / `Enter` | `Space` / `Enter` | `Ctrl+Space` | Toggle playback |
+| **Next / Previous Track** | `n` / `b` | `→` / `←` | `Ctrl+N` / `Ctrl+P` | Skip between songs |
+| **Seek** | `←` / `→` | `←` / `→` | `←` / `→` | Seek backward / forward |
+| **Volume** | `1` / `2` | `+` / `-` | `Ctrl++` / `Ctrl+-` | Decrease / Increase volume |
+| **Cycle Play Mode** | `m` | `m` | `m` | List → Loop → Shuffle → Stop → Repeat Queue |
 
 ### Navigation & Queue
-| Action | Keybinding | Description |
-| :--- | :--- | :--- |
-| **Navigate** | `ARROW_UP` / `ARROW_DOWN` | Move selection |
-| **Switch Tabs/Cards** | `TAB` | Cycle between UI panels |
-| **Add to Queue** | `a` | Enqueue selected track |
-| **Remove from Queue** | `d` | Dequeue selected track |
-| **Filter by Folder** | `f` | Apply folder filter |
-| **Clear Filter** | `c` | Reset active search/filters |
-| **Quit** | `q` | Exit application |
+| Action | Default (Vim) | Arrows Scheme | Emacs Scheme | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| **Navigate** | `↑` / `↓` | `↑` / `↓` | `↑` / `↓` | Move selection |
+| **Switch Panels** | `Tab` | `Tab` | `Tab` | Cycle between UI panels |
+| **Add to Queue** | `a` | `a` | `Ctrl+A` | Enqueue selected track |
+| **Remove from Queue** | `d` | `d` | `Ctrl+D` | Dequeue selected track |
+| **Filter by Folder** | `f` | `f` | `Ctrl+F` | Apply folder filter |
+| **Clear Filter** | `c` | `c` | `Ctrl+C` | Reset active search/filters |
+| **Quit** | `q` | `q` | `Ctrl+Q` | Exit application |
+
+### Other Useful Keys
+| Action | Default (Vim) | Arrows Scheme | Emacs Scheme | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| **Mute** | `x` | `x` | `Ctrl+X` | Toggle mute (volume 0 without pausing) |
+| **Mute (toggle)** | `x` | `x` | `Ctrl+X` | Toggle mute without pausing |
+| **Save Stream** | `y` | `y` | `y` | Save cached stream to local music folder |
+| **Retry Lyrics** | `l` | `l` | `l` | Manual title/artist override for lyrics |
+| **Waveform Style** | `w` | `w` | `w` | Toggle raw/smooth waveform |
+| **Cycle Sort** | `T` | `T` | `T` | Cycle local list sort (folder/title/artist) |
+| **Refresh UI** | `k` | `k` | `Ctrl+L` | Force full redraw |
+| **Console/Logs** | `t` | `t` | `Ctrl+T` | Open console overlay |
+| **Cheatsheet** | `?` | `?` | `?` | **Show this help** |
+| **Settings** | `s` | `s` | `s` | Open settings panel |
+| **Escape** | `Esc` | `Esc` | `Esc` | Return to local library, clear filters |
 
 </div>
+
+### Key Scheme Preset
+Change the default key bindings without editing individual hotkeys:
+
+```ini
+# In config.txt
+KeyScheme=vim      # default: vim-like (/, n/b, p, 1/2)
+KeyScheme=arrows   # arrow-heavy (Enter=play, +=vol, arrows=nav)
+KeyScheme=emacs    # emacs-like (C-s search, C-n/C-p next/prev)
+```
+
+Set in Settings → Animation tab → KeyScheme, or add `KeyScheme=arrows` to your `config.txt`. Changing the scheme automatically re-binds all defaults.
+
+### Persistent Key Hints
+A context-sensitive hint bar at the bottom of the screen shows the most relevant keys for the current screen (e.g., "↑/↓ navigate · Enter play · / search · /s: stream · a queue · q quit · ? help"). It updates automatically as you switch panels or modes.
 
 ### Running the App
 
