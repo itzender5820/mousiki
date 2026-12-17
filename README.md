@@ -1,9 +1,6 @@
 <div align="center">Mousiki 🎵
 
-> [!NOTE]
-> **Developer note:** Mousiki is released under the Apache License 2.0.
-> You are free to use, modify, fork, re-distribute, and sell the software,
-> subject to the terms of the license.
+
 
 ![Stars](https://img.shields.io/github/stars/itzender5820/mousiki?style=social)
 ![License](https://img.shields.io/badge/License-Apache_2.0-pink.svg)
