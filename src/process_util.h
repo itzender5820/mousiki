@@ -38,4 +38,11 @@ std::string shell_quote(const std::string& s);
 // already has on PATH during development/testing.
 std::string ytdlp_binary();
 
+#ifdef _WIN32
+// UTF-8 -> UTF-16 for the Win32 APIs (CreateProcessW &co). Declared here
+// and defined in process_util.cpp so windows.h doesn't leak into every
+// file that includes this header.
+std::wstring utf8_to_wide(const std::string& s);
+#endif
+
 } // namespace muisc

@@ -3,6 +3,14 @@ project(mousiki VERSION 0.1.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(MSVC)
+  # Statically link the CRT so a shipped mousiki.exe runs on machines that
+  # don't have the VC++ redistributable installed (the installer makes no
+  # such promise). Pair with vcpkg's x64-windows-static triplet in CI so
+  # libcurl/zlib end up using the same runtime.
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()

@@ -5,12 +5,20 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include "platform.h"
+#include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 extern char** environ;
+#endif
 
 namespace muisc {
 
@@ -157,6 +165,115 @@ static bool stream_decode_miniaudio(const fs::path& file_path, StreamingPcm& pcm
 // filesystem lives under its own prefix, not the standard FHS layout) —
 // posix_spawn would just fail outright with no diagnostic the user could
 // see, meaning decode silently never happened. posix_spawnp with a bare
+#ifdef _WIN32
+
+// Windows version of the Opus/stream decode fallback. Same command, same
+// carry-buffer decode loop as the POSIX implementation below, but spawned
+// with CreateProcessW directly -- no shell, no cmd.exe (see
+// process_util.cpp's run_capture for why that matters). The stdin/stderr
+// NUL redirect has the same purpose as the POSIX one: ffmpeg must never
+// touch our console.
+static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPcm& pcm,
+                                           const std::function<void(const float*, size_t)>& on_chunk) {
+    std::string cmd = "ffmpeg -nostdin -v error -i " + shell_quote(file_path.string())
+                     + " -f f32le -ac 1 -ar 44100 -";
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = nullptr;
+    sa.bInheritHandle = TRUE;
+    HANDLE out_read = nullptr, out_write = nullptr;
+    if (!CreatePipe(&out_read, &out_write, &sa, 0)) {
+        pcm.decode_failed.store(true);
+        pcm.decode_done.store(true);
+        return;
+    }
+    SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE h_nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_EXISTING, 0, nullptr);
+    if (h_nul == INVALID_HANDLE_VALUE) {
+        CloseHandle(out_read);
+        CloseHandle(out_write);
+        pcm.decode_failed.store(true);
+        pcm.decode_done.store(true);
+        return;
+    }
+    SetHandleInformation(h_nul, HANDLE_FLAG_INHERIT, TRUE);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput  = h_nul;
+    si.hStdOutput = out_write;
+    si.hStdError  = h_nul;
+
+    std::wstring cmdline = utf8_to_wide(cmd);
+    std::vector<wchar_t> cmdline_buf(cmdline.begin(), cmdline.end());
+    cmdline_buf.push_back(L'\0');
+
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmdline_buf.data(), nullptr, nullptr, TRUE,
+                        0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(h_nul);
+        CloseHandle(out_read);
+        CloseHandle(out_write);
+        pcm.decode_failed.store(true);
+        pcm.decode_done.store(true);
+        return;
+    }
+    CloseHandle(h_nul);
+    CloseHandle(out_write);
+
+    // Identical carry-buffer decode loop to the POSIX branch below: at
+    // most sizeof(float)-1 = 3 bytes can be left over between reads.
+    char carry[sizeof(float) - 1];
+    size_t carry_len = 0;
+    std::array<char, 65536> buf{};
+    while (true) {
+        DWORD n = 0;
+        if (!ReadFile(out_read, buf.data(), static_cast<DWORD>(buf.size()), &n, nullptr) || n == 0) break;
+        size_t total = carry_len + static_cast<size_t>(n);
+        size_t whole_floats = total / sizeof(float);
+        size_t whole_bytes  = whole_floats * sizeof(float);
+
+        if (whole_floats > 0) {
+            std::vector<float> chunk(whole_floats);
+            size_t out_byte = 0;
+            for (size_t i = 0; i < carry_len && out_byte < whole_bytes; ++i, ++out_byte)
+                reinterpret_cast<char*>(chunk.data())[out_byte] = carry[i];
+            size_t from_buf = whole_bytes - carry_len;
+            std::memcpy(reinterpret_cast<char*>(chunk.data()) + carry_len,
+                        buf.data(), from_buf);
+
+            pcm.append(chunk.data(), chunk.size());
+            if (on_chunk) on_chunk(chunk.data(), chunk.size());
+
+            size_t leftover_start = from_buf;
+            carry_len = static_cast<size_t>(n) - from_buf;
+            for (size_t i = 0; i < carry_len; ++i)
+                carry[i] = buf[leftover_start + i];
+        } else {
+            for (size_t i = 0; i < static_cast<size_t>(n) && carry_len < sizeof(carry); ++i)
+                carry[carry_len++] = buf[i];
+        }
+    }
+    CloseHandle(out_read);
+
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD status = 1;
+    GetExitCodeProcess(pi.hProcess, &status);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (status != 0 && pcm.available.load() == 0) {
+        pcm.decode_failed.store(true);
+    }
+    pcm.decode_done.store(true);
+}
+
+#else  // !_WIN32
+
 // "sh" resolves through PATH instead, which finds Termux's shell
 // wherever it actually lives.
 static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPcm& pcm,
@@ -256,6 +373,8 @@ static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPc
     }
     pcm.decode_done.store(true);
 }
+
+#endif  // _WIN32
 
 void stream_decode_ffmpeg(const fs::path& file_path, StreamingPcm& pcm,
                            const std::function<void(const float*, size_t)>& on_chunk) {

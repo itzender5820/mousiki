@@ -1,48 +1,42 @@
 =====================================================================
- MOUSIKI on Windows -- quick guide (no terminal knowledge needed)
+ MOUSIKI on Windows -- quick guide (native build, no WSL, no
+ terminal knowledge needed)
 =====================================================================
 
-Mousiki is a terminal music player. On Windows it runs inside WSL
-(Windows Subsystem for Linux) -- a free Windows feature that runs a
-small Linux system right beside Windows. Everything is set up for you
-automatically; you only click things.
+Mousiki is a terminal music player that runs natively on Windows:
+it opens in cmd, PowerShell, or Windows Terminal -- whichever you
+double-click from. No Linux layer, no WSL.
 
 ---------------------------------------------------------------------
 1. INSTALL
 ---------------------------------------------------------------------
 Option A (recommended): run  mousiki-installer.exe
     - No admin password needed, nothing to configure.
-    - If you left "Set up now" checked, it finishes the one-time
-      setup right away (see step 2).
+    - It asks once whether to install ffmpeg (needed for online
+      streaming) via winget -- say yes, or install it later with:
+          winget install Gyan.FFmpeg
 
-Option B (portable): just double-click  Mousiki.bat
-    - It does the same thing: sets itself up on first run.
+Option B (portable): unzip  mousiki-windows.zip  anywhere and
+double-click  Mousiki.bat
+    - mousiki.exe + yt-dlp.exe + Mousiki.bat stay together in that
+      folder; the launcher uses the bundled yt-dlp automatically.
 
 ---------------------------------------------------------------------
-2. FIRST RUN -- THE ONE-TIME SETUP
+2. FIRST RUN
 ---------------------------------------------------------------------
-On the very first launch Mousiki:
-    - checks whether WSL is installed,
-    - downloads mousiki (~40 MB) and installs it inside WSL.
+Double-click "Mousiki" (Start menu, desktop, or Mousiki.bat).
+A terminal window opens with the player. That's it -- there is no
+setup step after installing.
 
-If WSL is NOT installed yet, a guide page opens in your browser:
-follow it (it needs admin rights and usually one restart), then
-double-click Mousiki.bat again. That is the only manual part, once.
-
-When setup asks for a password: that is your LINUX/WSL password --
-the one you set when WSL first asked. Nothing shows on screen while
-you type. That is normal. Press Enter after typing.
-
-After that, every future launch opens the player directly.
+If the window shows odd characters, use Windows Terminal instead of
+the plain black window: it's preinstalled on Windows 11, or free
+from the Microsoft Store. (cmd/PowerShell work too, they just look
+simpler.)
 
 ---------------------------------------------------------------------
 3. USING THE PLAYER
 ---------------------------------------------------------------------
-Best looking: Windows Terminal (preinstalled on Windows 11, or free
-from the Microsoft Store). On Windows 10 the plain black window works
-too, just looks simpler.
-
-Key bindings (all of them are also in the on-screen help):
+Key bindings (also shown in the on-screen help):
     /            search your local music
     /s: <name>   search + stream a song online
     arrows       move around          p or Enter   play/pause
@@ -51,34 +45,38 @@ Key bindings (all of them are also in the on-screen help):
     a / d        add/remove from queue
 
 ---------------------------------------------------------------------
-4. USING YOUR WINDOWS MUSIC FILES
+4. USING YOUR MUSIC FILES
 ---------------------------------------------------------------------
-By default mousiki looks in the Linux home folder inside WSL. To play
-music that lives on Windows (e.g. C:\Users\YOU\Music), add one line
-to its config file:
+First launch creates the config at:
+    %USERPROFILE%\.config\mousiki\config.txt
 
-    1. In File Explorer's address bar type:   \\wsl$\Ubuntu\home\YOUR-WSL-USER
-       (enable "show hidden files" to see .config)
-    2. Open  .config\mousiki\config.txt  in Notepad
-    3. Add a line like:
-           LocalMusicPath=/mnt/c/Users/YOU/Music
-       (Windows C:\ becomes /mnt/c/ inside WSL)
-    4. Save, restart Mousiki.
+Point it at your music (Windows paths work directly -- no /mnt/
+anything):
+    LocalMusicPath=C:\Users\YOU\Music
+Add as many LocalMusicPath= lines as you like, save, restart.
 
 ---------------------------------------------------------------------
-5. TROUBLESHOOTING
+5. REQUIREMENTS
 ---------------------------------------------------------------------
-* "WSL is not set up" message  -> follow the guide it opened, restart,
-  double-click Mousiki.bat again.
-* Setup failed / no distro     -> open PowerShell (Start menu, type
-  "powershell") and run:   wsl --install -d Ubuntu
-  restart, then double-click Mousiki.bat again.
-* Weird characters in the window -> use Windows Terminal instead of
-  the plain black window (Microsoft Store, free).
-* Streaming not working after a
-  while (YouTube changes things) -> in the Mousiki start-menu folder's
-  WSL, updates come automatically with each mousiki release; you can
-  also re-run Mousiki.bat /setup after deleting the old package, or
-  simply install the newest Mousiki release again.
+- Windows 10 or 11 (x64)
+- ffmpeg for online streaming (the installer offers to get it;
+  local file playback of mp3/flac/ogg/m4a works without it)
+- Nothing else. yt-dlp ships inside the installer/zip.
+
+---------------------------------------------------------------------
+6. TROUBLESHOOTING
+---------------------------------------------------------------------
+* "ffmpeg not found" note at startup -> run once:
+      winget install Gyan.FFmpeg
+  (then open a NEW terminal window so PATH refreshes)
+* Weird characters in the window -> use Windows Terminal.
+* Streaming stopped working after a while (YouTube changes things
+  often) -> install the newest Mousiki release; it ships a fresh
+  yt-dlp.
+* Antivirus/SmartScreen warns about the installer -> it's unsigned
+  (no paid code-signing cert); "More info" -> "Run anyway".
+* Audio problems -> mousiki uses WASAPI (the standard Windows audio
+  API); check the app volume (1/2 keys) and your Windows volume
+  mixer for "mousiki".
 
 =====================================================================

@@ -1,13 +1,35 @@
 #include "native_duration.h"
+#include "platform.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <vector>
+#ifdef _WIN32
+#include <io.h>        // _open/_read/_close/_lseeki64
+#include <sys/types.h> // off_t
+#include <fcntl.h>     // _O_RDONLY/_O_BINARY
+#include <sys/stat.h>  // fstat
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <vector>
+#endif
 
 namespace muisc {
+
+#ifdef _WIN32
+// pread() doesn't exist on Windows; seek-then-read is safe here because
+// probe_duration_native() opens, parses, and closes the file within one
+// call -- nothing else ever touches this fd.
+static ssize_t pread_compat(int fd, void* buf, size_t count, off_t offset) {
+    if (_lseeki64(fd, static_cast<long long>(offset), SEEK_SET) == -1) return -1;
+    return static_cast<ssize_t>(_read(fd, buf, static_cast<unsigned int>(count)));
+}
+#else
+static ssize_t pread_compat(int fd, void* buf, size_t count, off_t offset) {
+    return pread(fd, buf, count, offset);
+}
+#endif
 
 namespace {
 
@@ -73,7 +95,7 @@ uint32_t parse_ogg_duration(int fd, off_t file_size) {
     size_t read_len = static_cast<size_t>(file_size - seek_pos);
 
     std::vector<uint8_t> buf(read_len);
-    if (pread(fd, buf.data(), read_len, seek_pos) != static_cast<ssize_t>(read_len)) return 0;
+    if (pread_compat(fd, buf.data(), read_len, seek_pos) != static_cast<ssize_t>(read_len)) return 0;
 
     for (ssize_t i = static_cast<ssize_t>(read_len) - 14; i >= 0; --i) {
         if (std::memcmp(buf.data() + i, "OggS", 4) == 0) {
@@ -101,14 +123,14 @@ uint32_t parse_mp3_duration(int fd, off_t file_size) {
 
     off_t offset = 0;
     uint8_t id3_hdr[10];
-    if (pread(fd, id3_hdr, 10, 0) == 10 && std::memcmp(id3_hdr, "ID3", 3) == 0) {
+    if (pread_compat(fd, id3_hdr, 10, 0) == 10 && std::memcmp(id3_hdr, "ID3", 3) == 0) {
         uint32_t tag_size = ((id3_hdr[6] & 0x7F) << 21) | ((id3_hdr[7] & 0x7F) << 14) |
                              ((id3_hdr[8] & 0x7F) << 7) | (id3_hdr[9] & 0x7F);
         offset = 10 + tag_size;
     }
 
     uint8_t scan_buf[8192];
-    ssize_t read_bytes = pread(fd, scan_buf, sizeof(scan_buf), offset);
+    ssize_t read_bytes = pread_compat(fd, scan_buf, sizeof(scan_buf), offset);
     if (read_bytes < 4) return 0;
 
     for (ssize_t i = 0; i < read_bytes - 4; ++i) {
@@ -160,11 +182,22 @@ uint32_t parse_flac_duration(int fd) {
 } // namespace
 
 uint32_t probe_duration_native(const fs::path& path) {
+#ifdef _WIN32
+    // _O_BINARY is not optional: text-mode translation would rewrite
+    // \r\n and truncate at 0x1A, corrupting every binary format we
+    // parse here.
+    int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
+#else
     int fd = open(path.c_str(), O_RDONLY);
+#endif
     if (fd < 0) return 0;
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+#ifdef _WIN32
+        _close(fd);
+#else
         close(fd);
+#endif
         return 0;
     }
 
@@ -177,7 +210,11 @@ uint32_t probe_duration_native(const fs::path& path) {
     else if (ext == ".mp3") duration = parse_mp3_duration(fd, st.st_size);
     else if (ext == ".flac") duration = parse_flac_duration(fd);
 
+#ifdef _WIN32
+    _close(fd);
+#else
     close(fd);
+#endif
     return duration;
 }
 

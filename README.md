@@ -44,7 +44,7 @@ h spectrum visualizers, synced lyrics, and online streaming, all without leaving
 ## 🚀 Supported Platforms
 
 - **Native Support:** **Linux**, **macOS**, and **Android (Termux)**.
-- **Windows:** via **WSL** (Windows Subsystem for Linux) -- one double-clickable installer sets everything up for you (see below). Native Windows is not supported (the app is built on POSIX terminal/process APIs); the WSL route is the officially supported one and needs no tuning.
+- **Windows:** **native** (new) -- runs directly in cmd / PowerShell / Windows Terminal via a double-clickable installer. Fresh port; real-world feedback from Windows machines very welcome.
 
 ## 📦 Install (no terminal needed)
 
@@ -55,7 +55,7 @@ Everywhere, the app then lives in your **Start menu / Launchpad / app menu** as
 
 | System | Download | How to install |
 | :--- | :--- | :--- |
-| **Windows** (10/11) | `mousiki-installer.exe` | Run it (no admin needed). First launch does a one-time ~40 MB setup inside WSL automatically; if WSL isn't installed yet it opens the official guide for you. Portable alternative: `mousiki-windows.zip` (just `Mousiki.bat` inside). Full guide: `packaging/windows/README-WINDOWS.txt` |
+| **Windows** (10/11, x64) | `mousiki-installer.exe` | Run it (no admin needed) -- native build, no WSL. Optionally installs ffmpeg via winget for online streaming. Portable alternative: `mousiki-windows.zip` (mousiki.exe + yt-dlp.exe + `Mousiki.bat`). Full guide: `packaging/windows/README-WINDOWS.txt` |
 | **macOS** | `Mousiki-macos-*.zip` | Unzip, drag `Mousiki.app` to Applications. First launch: right-click → Open (the app isn't notarized yet). Needs [Homebrew](https://brew.sh) ffmpeg once: `brew install ffmpeg` |
 | **Ubuntu / Debian / Mint / Pop!_OS** | `mousiki_*_amd64.deb` | Double-click → Software Install, or `sudo apt install ./mousiki_*.deb`. Bundles yt-dlp; pulls ffmpeg automatically |
 | **Fedora / RHEL / Alma** | `mousiki-*.rpm` | Double-click in GNOME Software, or `sudo dnf install ./mousiki-*.rpm`. Bundles yt-dlp; pulls ffmpeg automatically |
@@ -63,8 +63,8 @@ Everywhere, the app then lives in your **Start menu / Launchpad / app menu** as
 
 The `.deb`/`.rpm`/`install.sh` all ship the same tree: the player in `PATH`,
 a bundled `yt-dlp` where the app looks for it first, a terminal-launching
-`.desktop` entry, and icons. On Windows the `.bat`/installer drives the same
-thing inside WSL (the `.deb` from the release is what gets installed there).
+`.desktop` entry, and icons. On Windows the installer ships `mousiki.exe` +
+`yt-dlp.exe` + a launcher bat that the app finds its bundled yt-dlp through.
 
 Every release is built automatically by `.github/workflows/release.yml`:
 push a `v*` tag and all five artifacts above are attached to the Release.

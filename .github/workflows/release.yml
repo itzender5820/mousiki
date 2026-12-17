@@ -15,8 +15,7 @@ permissions:
 
 jobs:
   # ------------------------------------------------------------------
-  # Debian/Ubuntu .deb  (also produces the fixed-name asset that
-  # Mousiki.bat downloads on Windows: mousiki-linux-amd64.deb)
+  # Debian/Ubuntu .deb
   # ------------------------------------------------------------------
   build-linux-deb:
     runs-on: ubuntu-latest
@@ -31,9 +30,6 @@ jobs:
           VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
         run: |
           bash packaging/linux/build-deb.sh
-          # fixed-name copy so Windows' Mousiki.bat can always fetch
-          # releases/latest/download/mousiki-linux-amd64.deb
-          cp dist/mousiki_*_amd64.deb dist/mousiki-linux-amd64.deb
           ls -lh dist/
       - uses: actions/upload-artifact@v4
         with:
@@ -64,7 +60,8 @@ jobs:
           path: dist/*.rpm
 
   # ------------------------------------------------------------------
-  # Windows: NSIS installer .exe + portable zip with the launcher
+  # Windows: native mousiki.exe (MSVC + vcpkg static triplet so the CRT
+  # stays self-contained), NSIS installer .exe, portable zip
   # ------------------------------------------------------------------
   build-windows:
     runs-on: windows-latest
@@ -72,6 +69,21 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install NSIS
         run: choco install nsis -y --no-progress
+      - name: Install dependencies (static triplet matches the /MT CRT)
+        run: vcpkg install curl:x64-windows-static zlib:x64-windows-static
+      - name: Build mousiki.exe
+        run: |
+          cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static
+          cmake --build build --config Release
+      - name: Download yt-dlp.exe
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile yt-dlp.exe -UseBasicParsing
+      - name: Stage files for the installer
+        shell: cmd
+        run: |
+          copy /Y build\Release\mousiki.exe packaging\windows\mousiki.exe
+          copy /Y yt-dlp.exe packaging\windows\yt-dlp.exe
       - name: Build installer
         shell: cmd
         run: |
@@ -83,7 +95,7 @@ jobs:
         run: |
           $stage = Join-Path $env:RUNNER_TEMP "mousiki-windows"
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          Copy-Item packaging\windows\Mousiki.bat, packaging\windows\README-WINDOWS.txt $stage
+          Copy-Item packaging\windows\Mousiki.bat, packaging\windows\README-WINDOWS.txt, packaging\windows\mousiki.exe, packaging\windows\yt-dlp.exe $stage
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Compress-Archive -Path "$stage\*" -DestinationPath dist\mousiki-windows.zip -Force
           Copy-Item packaging\windows\mousiki-installer.exe dist\

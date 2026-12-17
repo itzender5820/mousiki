@@ -10,8 +10,11 @@
 #include <random>
 #include <sstream>
 #include <thread>
+#include "home_dir.h"
+#ifndef _WIN32
 #include <unistd.h>
 #include <sys/utsname.h>
+#endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
@@ -556,9 +559,7 @@ void App::submit_search() {
 
 void App::write_load_timing_log(const std::string& title, bool is_local, double t_resolve,
                                  double t_probe, double t_total, const std::string& error) {
-    const char* home = std::getenv("HOME");
-    if (!home) return;
-    fs::path dir = fs::path(home) / ".cache" / "mousiki";
+    fs::path dir = home_dir() / ".cache" / "mousiki";
     std::error_code ec;
     fs::create_directories(dir, ec);
     std::ofstream log(dir / "load_timing.log", std::ios::app);
@@ -1847,8 +1848,7 @@ void App::handle_key(int key) {
                     if (!settings_.local_music_paths.empty()) {
                         dest_dir = settings_.local_music_paths[0];
                     } else {
-                        const char* home = std::getenv("HOME");
-                        dest_dir = home ? std::string(home) + "/Music" : "./Music";
+                        dest_dir = (home_dir() / "Music").string();
                     }
                     std::error_code ec;
                     fs::create_directories(dest_dir, ec);
@@ -3499,11 +3499,15 @@ int App::run() {
     {
         // Verbose-only startup facts -- "what the OS provided" at the
         // very start of the session, before anything else has run.
+#ifdef _WIN32
+        ConsoleLog::instance().log_verbose("os: Windows (native build)");
+#else
         struct utsname uts{};
         if (uname(&uts) == 0) {
             ConsoleLog::instance().log_verbose(std::string("os: ") + uts.sysname + " " + uts.release + " " + uts.machine);
         }
-        ConsoleLog::instance().log_verbose("home: " + std::string(std::getenv("HOME") ? std::getenv("HOME") : "(unset)"));
+#endif
+        ConsoleLog::instance().log_verbose("home: " + home_dir().string());
     }
 
     // Session snapshot restore -- only when the feature's on. A missing
