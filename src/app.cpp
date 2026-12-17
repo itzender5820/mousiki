@@ -1,4 +1,5 @@
 #include "app.h"
+#include "settings.h"
 #include "console_log.h"
 #include <algorithm>
 #include <chrono>
@@ -10,8 +11,11 @@
 #include <random>
 #include <sstream>
 #include <thread>
+#include "home_dir.h"
+#ifndef _WIN32
 #include <unistd.h>
 #include <sys/utsname.h>
+#endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
@@ -556,9 +560,7 @@ void App::submit_search() {
 
 void App::write_load_timing_log(const std::string& title, bool is_local, double t_resolve,
                                  double t_probe, double t_total, const std::string& error) {
-    const char* home = std::getenv("HOME");
-    if (!home) return;
-    fs::path dir = fs::path(home) / ".cache" / "mousiki";
+    fs::path dir = home_dir() / ".cache" / "mousiki";
     std::error_code ec;
     fs::create_directories(dir, ec);
     std::ofstream log(dir / "load_timing.log", std::ios::app);
@@ -1298,7 +1300,7 @@ int App::settings_max_row() const {
     switch (settings_tab_) {
         case 0: return 13; // COLOR_SCHEMA: 14 rows
         case 1: return 6;  // ONOFF_SCHEMA: 7 rows
-        case 2: return 7;  // ANIM_SCHEMA: 8 rows
+        case 2: return 8;  // ANIM_SCHEMA: 9 rows (added KeyScheme)
         case 3: {
             int letters = 0;
             for (char c = 'A'; c <= 'Z'; ++c) if (settings_.font_map.count(c)) ++letters;
@@ -1375,6 +1377,7 @@ std::vector<std::string> App::settings_options_for(int tab, int row) const {
             case 5: return {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"};
             case 6: return {"left", "center", "right"};
             case 7: return {"full", "word by word", "line by line", "letter by letter", "active line only", "active word only"};
+            case 8: return {"vim", "arrows", "emacs"};
         }
     }
     return {};
@@ -1421,6 +1424,13 @@ void App::settings_commit_edit() {
                 else if (v == "active word only") settings_.lyrics_animation = 4;
                 else if (v == "line by line") settings_.lyrics_animation = 5;
                 else settings_.lyrics_animation = 0;
+                break;
+            case 8:
+                if (v == "vim") settings_.key_scheme = KeyScheme::Vim;
+                else if (v == "arrows") settings_.key_scheme = KeyScheme::Arrows;
+                else if (v == "emacs") settings_.key_scheme = KeyScheme::Emacs;
+                else settings_.key_scheme = KeyScheme::Vim;
+                apply_default_hotkeys(settings_);  // Re-apply hotkeys when scheme changes
                 break;
         }
     } else if (settings_tab_ == 3 && settings_row_ >= 0 && settings_row_ < kRefRowCount) {
@@ -1847,8 +1857,7 @@ void App::handle_key(int key) {
                     if (!settings_.local_music_paths.empty()) {
                         dest_dir = settings_.local_music_paths[0];
                     } else {
-                        const char* home = std::getenv("HOME");
-                        dest_dir = home ? std::string(home) + "/Music" : "./Music";
+                        dest_dir = (home_dir() / "Music").string();
                     }
                     std::error_code ec;
                     fs::create_directories(dest_dir, ec);
@@ -3288,6 +3297,39 @@ int App::player_view_height(int w) const {
 // Frame assembly
 // ---------------------------------------------------------------------
 
+// ---------------------------------------------------------------------
+// Persistent status bar hints (context-sensitive)
+// ---------------------------------------------------------------------
+std::string App::status_hint() const {
+    switch (mode_) {
+        case Mode::Browse: {
+            if (queue_focus_) {
+                return "↑/↓ navigate · a add · d remove · u/d reorder · Tab switch · ESC browse";
+            }
+            if (list_source_ == ListSource::Online) {
+                return "↑/↓ navigate · Enter play · a queue · / search · ESC local";
+            }
+            return "↑/↓ navigate · Enter play · / search · /s: stream · a queue · q quit · ? help";
+        }
+        case Mode::Search:
+            return "Type query · Enter search · ESC cancel";
+        case Mode::Settings:
+            return "Tab switch tab · ↑/↓ navigate · Enter edit · ←/→ cycle · s save · ESC back";
+        case Mode::ColorEdit:
+            return "Type key/color · Enter save · ESC cancel";
+        case Mode::Console:
+            return "t/ESC close · ↑/↓ scroll";
+        case Mode::Cheatsheet:
+            return "?/ESC close";
+        case Mode::BulkAdd:
+            return "Paste link · Enter fetch · ↑/↓ select · Space toggle · Enter queue · ESC cancel";
+        case Mode::RetryLyrics:
+            return "Edit title/artist · Tab next field · Enter fetch · ESC cancel";
+        default:
+            return "";
+    }
+}
+
 std::string App::render_frame(TerminalIO& term) {
     // Notifications ("ui refreshed", "saved session snapshot", ...) are
     // meant to be a brief pulse, not a permanent fixture. status_line_ is
@@ -3440,6 +3482,12 @@ std::string App::render_frame(TerminalIO& term) {
         frame << "  " << status_line_ << "\n";
     }
 
+    // Persistent context-sensitive key hints at the bottom
+    std::string hint = status_hint();
+    if (!hint.empty()) {
+        frame << "\x1b[90m  " << hint << "\x1b[0m\n";
+    }
+
     frame << "\x1b[0J";
 
     // Bulk Add / Retry Lyrics: stamp their floating panel on top of the
@@ -3499,11 +3547,15 @@ int App::run() {
     {
         // Verbose-only startup facts -- "what the OS provided" at the
         // very start of the session, before anything else has run.
+#ifdef _WIN32
+        ConsoleLog::instance().log_verbose("os: Windows (native build)");
+#else
         struct utsname uts{};
         if (uname(&uts) == 0) {
             ConsoleLog::instance().log_verbose(std::string("os: ") + uts.sysname + " " + uts.release + " " + uts.machine);
         }
-        ConsoleLog::instance().log_verbose("home: " + std::string(std::getenv("HOME") ? std::getenv("HOME") : "(unset)"));
+#endif
+        ConsoleLog::instance().log_verbose("home: " + home_dir().string());
     }
 
     // Session snapshot restore -- only when the feature's on. A missing

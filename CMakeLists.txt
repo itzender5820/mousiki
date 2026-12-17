@@ -3,6 +3,17 @@ project(mousiki VERSION 0.1.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(MSVC)
+  # Statically link the CRT so a shipped mousiki.exe runs on machines that
+  # don't have the VC++ redistributable installed (the installer makes no
+  # such promise). Pair with vcpkg's x64-windows-static triplet in CI so
+  # libcurl/zlib end up using the same runtime.
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  # <cmath> only defines M_PI when this is set before it is included
+  # (MSVC keeps M_PI out of the default namespace).
+  add_compile_definitions(_USE_MATH_DEFINES)
+endif()
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -99,5 +110,7 @@ elseif(UNIX AND NOT APPLE)
   # enable both shims and let the PipeWire session manager intercept them.
   target_link_libraries(mousiki PRIVATE dl m)
 endif()
+
+add_subdirectory(tests)
 
 message(STATUS "mousiki: building for ${CMAKE_SYSTEM_NAME}")

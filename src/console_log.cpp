@@ -1,4 +1,5 @@
 #include "console_log.h"
+#include "home_dir.h"
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
@@ -11,8 +12,7 @@ namespace muisc {
 namespace fs = std::filesystem;
 
 static fs::path log_dir() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
+    fs::path base = home_dir();
     return base / ".cache" / "mousiki" / "logs";
 }
 
@@ -20,7 +20,13 @@ static std::string now_hms() {
     auto now = std::chrono::system_clock::now();
     std::time_t t = std::chrono::system_clock::to_time_t(now);
     std::tm tmv{};
+#ifdef _WIN32
+    // MSVC thread-safe localtime takes (tm*, time_t*) -- the reverse
+    // of the POSIX localtime_r(time_t*, tm*) argument order.
+    localtime_s(&tmv, &t);
+#else
     localtime_r(&t, &tmv);
+#endif
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
     return buf;
