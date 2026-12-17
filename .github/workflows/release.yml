@@ -15,6 +15,23 @@ permissions:
 
 jobs:
   # ------------------------------------------------------------------
+  # Unit tests (Linux)
+  # ------------------------------------------------------------------
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libcurl4-openssl-dev zlib1g-dev
+      - name: Build and run tests
+        run: |
+          cmake -B build -DBUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target mousiki_tests
+          ./build/tests/mousiki_tests
+
+  # ------------------------------------------------------------------
   # Debian/Ubuntu .deb
   # ------------------------------------------------------------------
   build-linux-deb:
@@ -136,7 +153,7 @@ jobs:
   # ------------------------------------------------------------------
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build-linux-deb, build-linux-rpm, build-windows, build-macos]
+    needs: [build-linux-deb, build-linux-rpm, build-windows, build-macos, test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

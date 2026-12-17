@@ -111,4 +111,6 @@ elseif(UNIX AND NOT APPLE)
   target_link_libraries(mousiki PRIVATE dl m)
 endif()
 
+add_subdirectory(tests)
+
 message(STATUS "mousiki: building for ${CMAKE_SYSTEM_NAME}")
