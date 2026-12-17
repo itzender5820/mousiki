@@ -6,6 +6,7 @@
 #include <vector>
 #ifdef _WIN32
 #include <io.h>        // _open/_read/_close/_lseeki64
+#include <stdio.h>      // SEEK_SET
 #include <sys/types.h> // off_t
 #include <fcntl.h>     // _O_RDONLY/_O_BINARY
 #include <sys/stat.h>  // fstat
@@ -51,7 +52,7 @@ uint32_t parse_mp4_duration(int fd, off_t file_size) {
     off_t offset = 0;
     uint8_t hdr[8];
     while (offset + 8 <= file_size) {
-        if (pread(fd, hdr, 8, offset) != 8) break;
+        if (pread_compat(fd, hdr, 8, offset) != 8) break;
         uint32_t atom_size = read_be32(hdr);
         if (atom_size == 0) break;
 
@@ -60,13 +61,13 @@ uint32_t parse_mp4_duration(int fd, off_t file_size) {
             off_t moov_end = offset + atom_size;
             while (sub_offset + 8 <= moov_end) {
                 uint8_t sub_hdr[8];
-                if (pread(fd, sub_hdr, 8, sub_offset) != 8) break;
+                if (pread_compat(fd, sub_hdr, 8, sub_offset) != 8) break;
                 uint32_t sub_size = read_be32(sub_hdr);
                 if (sub_size == 0) break;
 
                 if (std::memcmp(sub_hdr + 4, "mvhd", 4) == 0) {
                     uint8_t mvhd[32];
-                    if (pread(fd, mvhd, sizeof(mvhd), sub_offset + 8) >= 24) {
+                    if (pread_compat(fd, mvhd, sizeof(mvhd), sub_offset + 8) >= 24) {
                         uint8_t version = mvhd[0];
                         if (version == 0) {
                             uint32_t timescale = read_be32(mvhd + 12);
@@ -172,7 +173,7 @@ uint32_t parse_mp3_duration(int fd, off_t file_size) {
 // FLAC STREAMINFO block.
 uint32_t parse_flac_duration(int fd) {
     uint8_t buf[42];
-    if (pread(fd, buf, 42, 0) != 42 || std::memcmp(buf, "fLaC", 4) != 0 || (buf[4] & 0x7F) != 0) return 0;
+    if (pread_compat(fd, buf, 42, 0) != 42 || std::memcmp(buf, "fLaC", 4) != 0 || (buf[4] & 0x7F) != 0) return 0;
     uint32_t sample_rate = (uint32_t(buf[18]) << 12) | (uint32_t(buf[19]) << 4) | (uint32_t(buf[20]) >> 4);
     uint64_t total_samples = (uint64_t(buf[20] & 0x0F) << 32) | (uint64_t(buf[21]) << 24) |
                               (uint64_t(buf[22]) << 16) | (uint64_t(buf[23]) << 8) | uint64_t(buf[24]);
@@ -186,7 +187,7 @@ uint32_t probe_duration_native(const fs::path& path) {
     // _O_BINARY is not optional: text-mode translation would rewrite
     // \r\n and truncate at 0x1A, corrupting every binary format we
     // parse here.
-    int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
+    int fd = _wopen(path.c_str(), _O_RDONLY | _O_BINARY);
 #else
     int fd = open(path.c_str(), O_RDONLY);
 #endif

@@ -10,6 +10,9 @@ if(MSVC)
   # such promise). Pair with vcpkg's x64-windows-static triplet in CI so
   # libcurl/zlib end up using the same runtime.
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  # <cmath> only defines M_PI when this is set before it is included
+  # (MSVC keeps M_PI out of the default namespace).
+  add_compile_definitions(_USE_MATH_DEFINES)
 endif()
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)

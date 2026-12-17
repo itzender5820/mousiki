@@ -1,4 +1,5 @@
 #include "terminal_ui.h"
+#include "platform.h"
 #include "console_log.h"
 #include "indic_handler.h"
 #include "utf8_util.h"
@@ -10,7 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <wchar.h> // wcwidth: UCRT declares it here, not via <cwchar>
+#include <wchar.h> // wcwidth on MinGW; MSVC uses mousiki_wcwidth() instead
 #else
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -179,7 +180,6 @@ int TerminalIO::poll_key() {
             case VK_LEFT:  return 'D';
             case VK_ESCAPE: return 27;
             case VK_RETURN:
-            case VK_NUMPADENTER:
                 g_utf8_queue.push_back(static_cast<unsigned char>('\n'));
                 break;
             case VK_BACK:
@@ -368,7 +368,13 @@ int TerminalIO::cols() const {
 static int codepoint_width(uint32_t cp) {
     if (cp == 0) return 0;
     if (is_indic_codepoint(cp)) return indic_codepoint_width(cp);
+#if defined(_WIN32) && defined(_MSC_VER) && !defined(__MINGW32__)
+    // MSVC has no wcwidth in its UCRT; use the compact approximation
+    // from platform.h instead (Indic code points never get here).
+    int w = mousiki_wcwidth(cp);
+#else
     int w = wcwidth(static_cast<wchar_t>(cp));
+#endif
     return w < 0 ? 0 : w;
 }
 // w
