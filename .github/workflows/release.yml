@@ -85,11 +85,20 @@ jobs:
           copy /Y build\Release\mousiki.exe packaging\windows\mousiki.exe
           copy /Y yt-dlp.exe packaging\windows\yt-dlp.exe
       - name: Build installer
-        shell: cmd
+        shell: pwsh
         run: |
-          cd packaging\windows
-          makensis installer.nsi
-          dir mousiki-installer.exe
+          # choco can leave makensis off the PATH later steps see --
+          # resolve it explicitly instead of trusting the shell.
+          $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) {
+            $candidate = Get-ChildItem "C:\Program Files*\NSIS\makensis.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($candidate) { $makensis = $candidate.FullName }
+          }
+          if (-not $makensis) { throw "makensis.exe not found -- choco install nsis did not put it where we look" }
+          Set-Location packaging\windows
+          & $makensis installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+          Get-Item mousiki-installer.exe
       - name: Build portable zip
         shell: pwsh
         run: |
