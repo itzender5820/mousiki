@@ -99,6 +99,15 @@ if ! print_dep "cmake" "cmake"; then
     MISSING+=("cmake")
 fi
 
+# Optional: Deno lets yt-dlp solve YouTube's JS challenges, which is what
+# unlocks the real audio-only streams (Opus 251 / AAC 140, stereo). Without it
+# mousiki falls back to a low-quality 360p-video audio track. Not added to
+# MISSING -- setup still succeeds without it.
+if ! print_dep "deno (optional)" "deno"; then
+    echo "  Tip: install Deno for better YouTube audio quality"
+    echo "       (macOS: brew install deno | Linux: https://deno.com)"
+fi
+
 # libcurl development headers -- needed at build time now that lyrics
 # fetching (src/http_client.cpp) links against libcurl directly instead
 # of shelling out to a Python script. The *runtime* library is normally
@@ -388,13 +397,24 @@ YTDLP_CONFIG_DIR="$HOME/.config/yt-dlp"
 mkdir -p "$YTDLP_CONFIG_DIR"
 
 if [ ! -f "$YTDLP_CONFIG_DIR/config" ]; then
-    echo '--extractor-args "youtube:player_client=android"' \
-        > "$YTDLP_CONFIG_DIR/config"
+    # Use the dynamic args based on whether Deno is available
+    if check_command deno; then
+        echo '--extractor-args "youtube:player_client=default,web"' \
+            > "$YTDLP_CONFIG_DIR/config"
+    else
+        echo '--extractor-args "youtube:player_client=android;player_skip=webpage,configs,js"' \
+            > "$YTDLP_CONFIG_DIR/config"
+    fi
 
     echo "Configured yt-dlp."
 elif ! grep -q "player_client" "$YTDLP_CONFIG_DIR/config"; then
-    echo '--extractor-args "youtube:player_client=android"' \
-        >> "$YTDLP_CONFIG_DIR/config"
+    if check_command deno; then
+        echo '--extractor-args "youtube:player_client=default,web"' \
+            >> "$YTDLP_CONFIG_DIR/config"
+    else
+        echo '--extractor-args "youtube:player_client=android;player_skip=webpage,configs,js"' \
+            >> "$YTDLP_CONFIG_DIR/config"
+    fi
 
     echo "Updated yt-dlp configuration."
 else

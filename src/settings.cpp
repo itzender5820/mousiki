@@ -1,4 +1,6 @@
 #include "settings.h"
+#include "app.h"
+#include "home_dir.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -290,42 +292,116 @@ void apply_default_hotkeys(Settings& s) {
     // or one where the user deliberately left a line out/blank -- still
     // gets sane defaults for whatever it didn't specify, instead of
     // those actions silently having no key bound at all.
-    {
-        static const std::unordered_map<std::string, std::string> defaults = {
-            {"HKeySetting",                     "s"},
-            {"HKeyNavigateUp",                  "ARROW_KEY_UP"},
-            {"HKeyNavigateDown",                "ARROW_KEY_DOWN"},
-            {"HKeyPlay",                        "ENTER"},
-            {"HKeySearch",                      "/"},
-            {"HKeySearchOnline",                "/s:"},
-            {"HKeyPlayNextSong",                "n"},
-            {"HKeyPlayPreviousSong",            "b"},
-            {"HKeySeekForward",                 "ARROW_KEY_RIGHT"},
-            {"HKeySeekBackward",                "ARROW_KEY_LEFT"},
-            {"HKeyIncreaseVolume",              "1"},
-            {"HKeyDecreaseVolume",              "2"},
-            {"HKeyAddHoveringSongToQueue",      "a"},
-            {"HKeyRemoveHoveringSongFromQueue", "d"},
-            {"HKeySwitchBetweenCards",          "TAB"},
-            {"HKeyTogglePlayPause",             "p"},
-            {"HKeyCyclePlayMode",               "m"},
-            {"HKeyFilterForFolder",             "f"},
-            {"HKeyClearFilter",                 "c"},
-            {"HKeyQuit",                        "q"},
-            {"HKeyResetPreference",             "e"},
-            {"HKeyDownloadStream",              "y"},
-            {"HKeyRefreshUi",                   "k"},
-            {"HKeyConsole",                     "t"},
-            {"HKeyToggleMute",                  "x"},
-            {"HKeyCheatsheet",                  "?"},
-            {"HKeyRetryLyrics",                 "l"},
-        };
-        for (const auto& [action, key] : defaults) {
-            // Only fill actions that are entirely absent from the config.
-            // A key explicitly set to "" (user unbound it on purpose) is
-            // left alone rather than silently re-bound.
-            if (s.hotkeys.find(action) == s.hotkeys.end()) s.hotkeys[action] = key;
+    //
+    // Key scheme presets:
+    //   Vim (default):    vim-like keys (/ search, n/b next/prev, p play, etc.)
+    //   Arrows:           arrow-heavy (Enter play, arrows navigate, + - volume, etc.)
+    //   Emacs:            emacs-like (C-n/C-p next/prev, C-s search, etc.)
+    static const std::unordered_map<std::string, std::string> vim_defaults = {
+        {"HKeySetting",                     "s"},
+        {"HKeyNavigateUp",                  "ARROW_KEY_UP"},
+        {"HKeyNavigateDown",                "ARROW_KEY_DOWN"},
+        {"HKeyPlay",                        "ENTER"},
+        {"HKeySearch",                      "/"},
+        {"HKeySearchOnline",                "/s:"},
+        {"HKeyPlayNextSong",                "n"},
+        {"HKeyPlayPreviousSong",            "b"},
+        {"HKeySeekForward",                 "ARROW_KEY_RIGHT"},
+        {"HKeySeekBackward",                "ARROW_KEY_LEFT"},
+        {"HKeyIncreaseVolume",              "1"},
+        {"HKeyDecreaseVolume",              "2"},
+        {"HKeyAddHoveringSongToQueue",      "a"},
+        {"HKeyRemoveHoveringSongFromQueue", "d"},
+        {"HKeySwitchBetweenCards",          "TAB"},
+        {"HKeyTogglePlayPause",             "p"},
+        {"HKeyCyclePlayMode",               "m"},
+        {"HKeyFilterForFolder",             "f"},
+        {"HKeyClearFilter",                 "c"},
+        {"HKeyQuit",                        "q"},
+        {"HKeyResetPreference",             "e"},
+        {"HKeyDownloadStream",              "y"},
+        {"HKeyRefreshUi",                   "k"},
+        {"HKeyConsole",                     "t"},
+        {"HKeyToggleMute",                  "x"},
+        {"HKeyCheatsheet",                  "?"},
+        {"HKeyRetryLyrics",                 "l"},
+    };
+
+    static const std::unordered_map<std::string, std::string> arrows_defaults = {
+        {"HKeySetting",                     "s"},
+        {"HKeyNavigateUp",                  "ARROW_KEY_UP"},
+        {"HKeyNavigateDown",                "ARROW_KEY_DOWN"},
+        {"HKeyPlay",                        "ENTER"},
+        {"HKeySearch",                      "/"},
+        {"HKeySearchOnline",                "/s:"},
+        {"HKeyPlayNextSong",                "ARROW_KEY_RIGHT"},
+        {"HKeyPlayPreviousSong",            "ARROW_KEY_LEFT"},
+        {"HKeySeekForward",                 "ARROW_KEY_RIGHT"},
+        {"HKeySeekBackward",                "ARROW_KEY_LEFT"},
+        {"HKeyIncreaseVolume",              "+"},
+        {"HKeyDecreaseVolume",              "-"},
+        {"HKeyAddHoveringSongToQueue",      "a"},
+        {"HKeyRemoveHoveringSongFromQueue", "d"},
+        {"HKeySwitchBetweenCards",          "TAB"},
+        {"HKeyTogglePlayPause",             " "},  // Space = play/pause
+        {"HKeyCyclePlayMode",               "m"},
+        {"HKeyFilterForFolder",             "f"},
+        {"HKeyClearFilter",                 "c"},
+        {"HKeyQuit",                        "q"},
+        {"HKeyResetPreference",             "e"},
+        {"HKeyDownloadStream",              "y"},
+        {"HKeyRefreshUi",                   "k"},
+        {"HKeyConsole",                     "t"},
+        {"HKeyToggleMute",                  "x"},
+        {"HKeyCheatsheet",                  "?"},
+        {"HKeyRetryLyrics",                 "l"},
+    };
+
+    static const std::unordered_map<std::string, std::string> emacs_defaults = {
+        {"HKeySetting",                     "s"},
+        {"HKeyNavigateUp",                  "ARROW_KEY_UP"},
+        {"HKeyNavigateDown",                "ARROW_KEY_DOWN"},
+        {"HKeyPlay",                        "ENTER"},
+        {"HKeySearch",                      "CTRL_S"},
+        {"HKeySearchOnline",                "CTRL_S :"},  // C-s then : for online
+        {"HKeyPlayNextSong",                "CTRL_N"},
+        {"HKeyPlayPreviousSong",            "CTRL_P"},
+        {"HKeySeekForward",                 "ARROW_KEY_RIGHT"},
+        {"HKeySeekBackward",                "ARROW_KEY_LEFT"},
+        {"HKeyIncreaseVolume",              "CTRL_EQUALS"},  // C-+
+        {"HKeyDecreaseVolume",              "CTRL_MINUS"},   // C--
+        {"HKeyAddHoveringSongToQueue",      "CTRL_A"},
+        {"HKeyRemoveHoveringSongFromQueue", "CTRL_D"},
+        {"HKeySwitchBetweenCards",          "TAB"},
+        {"HKeyTogglePlayPause",             "CTRL_SPACE"},
+        {"HKeyCyclePlayMode",               "m"},
+        {"HKeyFilterForFolder",             "CTRL_F"},
+        {"HKeyClearFilter",                 "CTRL_C"},
+        {"HKeyQuit",                        "CTRL_Q"},
+        {"HKeyResetPreference",             "e"},
+        {"HKeyDownloadStream",              "y"},
+        {"HKeyRefreshUi",                   "CTRL_L"},
+        {"HKeyConsole",                     "CTRL_T"},
+        {"HKeyToggleMute",                  "CTRL_X"},
+        {"HKeyCheatsheet",                  "?"},
+        {"HKeyRetryLyrics",                 "l"},
+    };
+
+    const auto& defaults = [&]() -> const std::unordered_map<std::string, std::string>& {
+        switch (s.key_scheme) {
+            case KeyScheme::Arrows: return arrows_defaults;
+            case KeyScheme::Emacs:  return emacs_defaults;
+            case KeyScheme::Vim:
+            default:                return vim_defaults;
         }
+        return vim_defaults; // unreachable, but silences warning
+    }();
+
+    for (const auto& [action, key] : defaults) {
+        // Only fill actions that are entirely absent from the config.
+        // A key explicitly set to "" (user unbound it on purpose) is
+        // left alone rather than silently re-bound.
+        if (s.hotkeys.find(action) == s.hotkeys.end()) s.hotkeys[action] = key;
     }
 }
 
@@ -334,15 +410,13 @@ void apply_default_hotkeys(Settings& s) {
 // =====================================================================
 
 fs::path config_path() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
+    fs::path base = home_dir();
     return base / ".config" / "mousiki" / "config.txt";
 }
 
 // Legacy path for migration
 static fs::path legacy_settings_path() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
+    fs::path base = home_dir();
     return base / ".config" / "mousiki" / "settings.txt";
 }
 
@@ -667,11 +741,20 @@ static Settings load_from_config(const fs::path& path) {
             std::string path = trim(unquote(value));
             if (!path.empty()) {
                 if (path[0] == '~') {
-                    const char* home = std::getenv("HOME");
-                    if (home) path = std::string(home) + path.substr(1);
+                    path = home_dir().string() + path.substr(1);
                 }
                 s.local_music_paths.push_back(path);
             }
+            continue;
+        }
+
+        // --- Key scheme ---
+        if (key == "KeyScheme" || key == "key_scheme") {
+            std::string v = trim(unquote(value));
+            for (auto& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v == "arrows") s.key_scheme = KeyScheme::Arrows;
+            else if (v == "emacs") s.key_scheme = KeyScheme::Emacs;
+            else s.key_scheme = KeyScheme::Vim;
             continue;
         }
 
@@ -870,6 +953,10 @@ void save_settings(const Settings& s) {
     out << "##-------------------------------------------\n\n";
     out << "ConsoleVerbosity=" << (s.console_verbosity == 1 ? "verbose" : "basic") << "\n## basic , verbose\n";
     out << "ShowStatusMessages=" << tf(s.show_status_messages) << "\n## bottom-of-screen notifications (\"play mode: shuffle\", \"saved session snapshot\", ...) -- turn off to silence them; they still go to the Console overlay ('t') regardless\n";
+    out << "## key_scheme = key binding preset: vim | arrows | emacs (default: vim)\n";
+    out << "KeyScheme=" << (s.key_scheme == KeyScheme::Vim ? "vim" :
+                           (s.key_scheme == KeyScheme::Arrows ? "arrows" : "emacs")) << "\n\n";
+
     out << "## basic   = every command mousiki ran (yt-dlp/ffprobe/ffmpeg/lyrics-fetch) + its raw output\n";
     out << "## verbose = basic, plus internal/OS-level events (terminal resize, audio device init, spawn errors, ...)\n";
     out << "## Log file: $HOME/.cache/mousiki/logs/console.log -- wiped fresh at the start of every session.\n";

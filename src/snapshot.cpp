@@ -1,4 +1,5 @@
 #include "snapshot.h"
+#include "home_dir.h"
 #include "tiny_json.h"
 #include <cstdlib>
 #include <fstream>
@@ -9,9 +10,7 @@ namespace muisc {
 using namespace tinyjson;
 
 fs::path snapshot_path() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
-    return base / ".cache" / "mousiki" / "snapshot" / "snapshot.json";
+    return home_dir() / ".cache" / "mousiki" / "snapshot" / "snapshot.json";
 }
 
 static Value track_to_json(const SnapshotTrack& t) {

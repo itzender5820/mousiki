@@ -1,4 +1,5 @@
 #include "cache_manager.h"
+#include "home_dir.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -6,9 +7,7 @@
 namespace muisc {
 
 CacheManager::CacheManager() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
-    cache_dir_ = base / ".cache" / "mousiki";
+    cache_dir_ = home_dir() / ".cache" / "mousiki";
     std::error_code ec;
     fs::create_directories(cache_dir_, ec); // ignore failure, we surface it on first write instead
 }

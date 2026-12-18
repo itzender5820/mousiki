@@ -1,16 +1,249 @@
 #include "terminal_ui.h"
-#include "console_log.h"
 #include "indic_handler.h"
 #include "utf8_util.h"
+#include "platform.h"
+#include "console_log.h"
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <iostream>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <wchar.h> // wcwidth on MinGW; MSVC uses mousiki_wcwidth() instead
+#else
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
+#endif
 #include <cwchar>
 
 namespace muisc {
+
+#ifdef _WIN32
+
+// =====================================================================
+// Windows console implementation
+// ---------------------------------------------------------------------
+// The POSIX implementation below runs the terminal in raw mode and reads
+// bytes. The Windows console has no raw mode -- instead we switch the
+// input handle out of "cooked" mode (no line buffering, no echo) and
+// pull KEY_EVENT records with PeekConsoleInput/ReadConsoleInput, the
+// closest equivalent: key-downs arrive one at a time, no Enter needed,
+// nothing echoed.
+//
+// The key-value contract is identical to the POSIX poll_key() (see
+// terminal_ui.h): arrows -> 'A'/'B'/'C'/'D', Escape -> 27, Backspace ->
+// 127, Enter -> '\n', Tab -> 9, printable keys -> their UTF-8 bytes one
+// poll_key() at a time, 0 when nothing is waiting.
+namespace {
+
+HANDLE g_hin = nullptr;                    // console input handle
+HANDLE g_hout = nullptr;                   // console output handle
+DWORD  g_in_mode_orig = 0;                 // saved for restore()
+bool   g_console_ok = false;               // false when there's no real console
+std::deque<unsigned char> g_utf8_queue;    // UTF-8 bytes pending from key events
+wchar_t g_pending_high = 0;                // high surrogate awaiting its low half
+
+void push_utf8(unsigned int cp) {
+    char b[4];
+    int n = 0;
+    if (cp < 0x80u) {
+        b[n++] = static_cast<char>(cp);
+    } else if (cp < 0x800u) {
+        b[n++] = static_cast<char>(0xC0u | (cp >> 6));
+        b[n++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+    } else if (cp < 0x10000u) {
+        b[n++] = static_cast<char>(0xE0u | (cp >> 12));
+        b[n++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+        b[n++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+    } else {
+        b[n++] = static_cast<char>(0xF0u | (cp >> 18));
+        b[n++] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+        b[n++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+        b[n++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+    }
+    for (int i = 0; i < n; ++i) g_utf8_queue.push_back(static_cast<unsigned char>(b[i]));
+}
+
+void flush_pending_surrogate() {
+    if (g_pending_high == 0) return;
+    g_pending_high = 0;
+    push_utf8(0xFFFDu); // Unicode replacement character
+}
+
+void push_utf16_unit(wchar_t wc) {
+    if (g_pending_high != 0) {
+        if (wc >= 0xDC00 && wc <= 0xDFFF) {
+            // Completes a surrogate pair: one code point above U+FFFF
+            // (emoji, rare scripts -- the search box takes any text).
+            unsigned int cp = 0x10000u +
+                             ((static_cast<unsigned int>(g_pending_high) - 0xD800u) << 10) +
+                             (static_cast<unsigned int>(wc) - 0xDC00u);
+            g_pending_high = 0;
+            push_utf8(cp);
+            return;
+        }
+        flush_pending_surrogate(); // high surrogate with no low partner
+    }
+    if (wc >= 0xD800 && wc <= 0xDBFF) {
+        g_pending_high = wc; // wait for the low half (arrives as the next key event)
+        return;
+    }
+    push_utf8(static_cast<unsigned int>(wc));
+}
+
+DWORD windows_input_mode() {
+    DWORD m = g_in_mode_orig;
+    m |= ENABLE_EXTENDED_FLAGS;       // required to control QuickEdit explicitly
+    m &= ~ENABLE_QUICK_EDIT_MODE;     // mouse-drag selection would otherwise
+                                      // freeze the input buffer while selected
+    m &= ~ENABLE_MOUSE_INPUT;         // mouse events would pollute the queue
+    m &= ~ENABLE_LINE_INPUT;          // no line buffering
+    m &= ~ENABLE_ECHO_INPUT;          // we draw everything ourselves
+    // ENABLE_PROCESSED_INPUT stays ON: Ctrl+C then raises a real
+    // CTRL_C_EVENT (default handler terminates), matching how SIGINT
+    // kills the POSIX raw-mode build.
+    return m;
+}
+
+} // namespace
+
+TerminalIO::TerminalIO() {
+    g_hin  = GetStdHandle(STD_INPUT_HANDLE);
+    g_hout = GetStdHandle(STD_OUTPUT_HANDLE);
+    g_console_ok = (g_hin != nullptr && g_hin != INVALID_HANDLE_VALUE) &&
+                   GetConsoleMode(g_hin, &g_in_mode_orig) != 0;
+    if (g_console_ok) SetConsoleMode(g_hin, windows_input_mode());
+
+    // The UI is painted with ANSI/VT escapes (colors, alt-screen, cursor
+    // hiding) and UTF-8 box-drawing/braille art: ask conhost for UTF-8
+    // output and VT interpretation. Windows Terminal does both natively.
+    if (g_hout != nullptr && g_hout != INVALID_HANDLE_VALUE) {
+        SetConsoleOutputCP(CP_UTF8);
+        DWORD om = 0;
+        if (GetConsoleMode(g_hout, &om) != 0)
+            SetConsoleMode(g_hout, om | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
+
+    std::cout << "\x1b[?1049h" << "\x1b[?25l" << std::flush; // enter alt-screen, hide cursor
+    raw_mode_active_ = true; // "we changed console state; restore() must undo it"
+}
+
+TerminalIO::~TerminalIO() { restore(); }
+
+void TerminalIO::restore() {
+    if (!raw_mode_active_) return;
+    std::cout << "\x1b[?25h" << "\x1b[?1049l" << std::flush; // show cursor, leave alt-screen
+    if (g_console_ok) SetConsoleMode(g_hin, g_in_mode_orig);
+    raw_mode_active_ = false;
+}
+
+void TerminalIO::reassert_raw_mode() {
+    // Console mode can't be clobbered by child processes the way termios
+    // can, but re-applying costs one API call and mirrors the POSIX
+    // build's defense-in-depth (re-assert raw mode on every poll).
+    if (!raw_mode_active_ || !g_console_ok) return;
+    SetConsoleMode(g_hin, windows_input_mode());
+}
+
+int TerminalIO::poll_key() {
+    reassert_raw_mode();
+    if (!g_console_ok) return 0;
+
+    // Bytes of a multi-byte character that came in earlier come out
+    // first, in order.
+    if (!g_utf8_queue.empty()) {
+        unsigned char c = g_utf8_queue.front();
+        g_utf8_queue.pop_front();
+        return c;
+    }
+
+    INPUT_RECORD ir;
+    DWORD got = 0;
+    while (PeekConsoleInputW(g_hin, &ir, 1, &got) != 0 && got == 1) {
+        if (ir.EventType != KEY_EVENT) {
+            // Mouse input is disabled above; drain anything else (window
+            // buffer-size events etc.) so it can never stall the loop.
+            if (ReadConsoleInputW(g_hin, &ir, 1, &got) == 0) break;
+            continue;
+        }
+        if (ReadConsoleInputW(g_hin, &ir, 1, &got) == 0) break;
+        const KEY_EVENT_RECORD& ke = ir.Event.KeyEvent;
+        if (!ke.bKeyDown) continue; // key-up events carry no character
+
+        switch (ke.wVirtualKeyCode) {
+            case VK_UP:    return 'A';
+            case VK_DOWN:  return 'B';
+            case VK_RIGHT: return 'C';
+            case VK_LEFT:  return 'D';
+            case VK_ESCAPE: return 27;
+            case VK_RETURN:
+                g_utf8_queue.push_back(static_cast<unsigned char>('\n'));
+                break;
+            case VK_BACK:
+                g_utf8_queue.push_back(127); // matches POSIX DEL (the app also accepts 8)
+                break;
+            case VK_TAB:
+                g_utf8_queue.push_back(9);
+                break;
+            default: {
+                // Printable keys. Ctrl+letter combos land here too
+                // (uChar.UnicodeChar in 0x01..0x1A); they come back as
+                // ordinary control bytes, which the app ignores -- same
+                // as the POSIX build.
+                wchar_t wc = ke.uChar.UnicodeChar;
+                if (wc != 0) push_utf16_unit(wc);
+                break;
+            }
+        }
+    }
+
+    if (!g_utf8_queue.empty()) {
+        unsigned char c = g_utf8_queue.front();
+        g_utf8_queue.pop_front();
+        return c;
+    }
+    if (g_pending_high != 0) {
+        // Lone high surrogate with no low half waiting: emit U+FFFD
+        // rather than hold the character forever.
+        flush_pending_surrogate();
+        if (!g_utf8_queue.empty()) {
+            unsigned char c = g_utf8_queue.front();
+            g_utf8_queue.pop_front();
+            return c;
+        }
+    }
+    return 0;
+}
+
+int TerminalIO::rows() const {
+    CONSOLE_SCREEN_BUFFER_INFO csbi{};
+    if (g_hout != nullptr && g_hout != INVALID_HANDLE_VALUE &&
+        GetConsoleScreenBufferInfo(g_hout, &csbi) != 0) {
+        int r = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+        if (r > 0) return r;
+    }
+    // Same safe-direction fallback reasoning as the POSIX rows() below:
+    // under-estimating only wastes vertical space; over-estimating
+    // breaks the overflow safety net.
+    ConsoleLog::instance().log_verbose("terminal: GetConsoleScreenBufferInfo failed -- falling back to 20");
+    return 20;
+}
+
+int TerminalIO::cols() const {
+    CONSOLE_SCREEN_BUFFER_INFO csbi{};
+    if (g_hout != nullptr && g_hout != INVALID_HANDLE_VALUE &&
+        GetConsoleScreenBufferInfo(g_hout, &csbi) != 0) {
+        int c = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+        if (c > 0) return c;
+    }
+    ConsoleLog::instance().log_verbose("terminal: GetConsoleScreenBufferInfo failed -- falling back to 40");
+    return 40;
+}
+
+#else  // !_WIN32
 
 static struct termios g_orig_termios;
 
@@ -130,10 +363,18 @@ int TerminalIO::cols() const {
     return 40;
 }
 
+#endif  // _WIN32
+
 static int codepoint_width(uint32_t cp) {
     if (cp == 0) return 0;
     if (is_indic_codepoint(cp)) return indic_codepoint_width(cp);
+#if defined(_WIN32) && defined(_MSC_VER) && !defined(__MINGW32__)
+    // MSVC has no wcwidth in its UCRT; use the compact approximation
+    // from platform.h instead (Indic code points never get here).
+    int w = mousiki_wcwidth(cp);
+#else
     int w = wcwidth(static_cast<wchar_t>(cp));
+#endif
     return w < 0 ? 0 : w;
 }
 // w
