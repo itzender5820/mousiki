@@ -8,10 +8,13 @@
 #include <deque>
 #include <iostream>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
-#include <wchar.h> // wcwidth on MinGW; MSVC uses mousiki_wcwidth() instead
 #else
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -42,7 +45,11 @@ namespace {
 HANDLE g_hin = nullptr;                    // console input handle
 HANDLE g_hout = nullptr;                   // console output handle
 DWORD  g_in_mode_orig = 0;                 // saved for restore()
+DWORD  g_out_mode_orig = 0;                // saved for restore()
+UINT   g_in_cp_orig = 0;                   // saved for restore()
+UINT   g_out_cp_orig = 0;                  // saved for restore()
 bool   g_console_ok = false;               // false when there's no real console
+bool   g_out_is_console = false;           // false when stdout is redirected/piped
 std::deque<unsigned char> g_utf8_queue;    // UTF-8 bytes pending from key events
 wchar_t g_pending_high = 0;                // high surrogate awaiting its low half
 
@@ -110,24 +117,38 @@ DWORD windows_input_mode() {
 
 } // namespace
 
+#ifndef ENABLE_PROCESSED_OUTPUT
+#define ENABLE_PROCESSED_OUTPUT 0x0001
+#endif
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+
 TerminalIO::TerminalIO() {
     g_hin  = GetStdHandle(STD_INPUT_HANDLE);
     g_hout = GetStdHandle(STD_OUTPUT_HANDLE);
     g_console_ok = (g_hin != nullptr && g_hin != INVALID_HANDLE_VALUE) &&
                    GetConsoleMode(g_hin, &g_in_mode_orig) != 0;
-    if (g_console_ok) SetConsoleMode(g_hin, windows_input_mode());
+    if (g_console_ok) {
+        g_in_cp_orig = GetConsoleCP();
+        SetConsoleCP(CP_UTF8);
+        SetConsoleMode(g_hin, windows_input_mode());
+    }
 
     // The UI is painted with ANSI/VT escapes (colors, alt-screen, cursor
     // hiding) and UTF-8 box-drawing/braille art: ask conhost for UTF-8
-    // output and VT interpretation. Windows Terminal does both natively.
-    if (g_hout != nullptr && g_hout != INVALID_HANDLE_VALUE) {
+    // output and VT interpretation, and write frames via WriteConsoleW.
+    g_out_is_console = (g_hout != nullptr && g_hout != INVALID_HANDLE_VALUE) &&
+                       GetConsoleMode(g_hout, &g_out_mode_orig) != 0;
+    if (g_out_is_console) {
+        g_out_cp_orig = GetConsoleOutputCP();
         SetConsoleOutputCP(CP_UTF8);
-        DWORD om = 0;
-        if (GetConsoleMode(g_hout, &om) != 0)
-            SetConsoleMode(g_hout, om | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        if (SetConsoleMode(g_hout, g_out_mode_orig | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) {
+            ConsoleLog::instance().log_verbose("terminal: SetConsoleMode(ENABLE_VIRTUAL_TERMINAL_PROCESSING) failed");
+        }
     }
 
-    std::cout << "\x1b[?1049h" << "\x1b[?25l" << std::flush; // enter alt-screen, hide cursor
+    write_utf8("\x1b[?1049h\x1b[?25l"); // enter alt-screen, hide cursor
     raw_mode_active_ = true; // "we changed console state; restore() must undo it"
 }
 
@@ -135,8 +156,15 @@ TerminalIO::~TerminalIO() { restore(); }
 
 void TerminalIO::restore() {
     if (!raw_mode_active_) return;
-    std::cout << "\x1b[?25h" << "\x1b[?1049l" << std::flush; // show cursor, leave alt-screen
-    if (g_console_ok) SetConsoleMode(g_hin, g_in_mode_orig);
+    write_utf8("\x1b[?25h\x1b[?1049l"); // show cursor, leave alt-screen
+    if (g_out_is_console) {
+        SetConsoleMode(g_hout, g_out_mode_orig);
+        if (g_out_cp_orig != 0) SetConsoleOutputCP(g_out_cp_orig);
+    }
+    if (g_console_ok) {
+        SetConsoleMode(g_hin, g_in_mode_orig);
+        if (g_in_cp_orig != 0) SetConsoleCP(g_in_cp_orig);
+    }
     raw_mode_active_ = false;
 }
 
@@ -365,12 +393,62 @@ int TerminalIO::cols() const {
 
 #endif  // _WIN32
 
+void TerminalIO::write_utf8(const std::string& s) {
+    if (s.empty()) return;
+#ifdef _WIN32
+    if (g_out_is_console) {
+        // Translate lone '\n' -> "\r\n" so line feeds return to column 0
+        // regardless of DISABLE_NEWLINE_AUTO_RETURN, matching _O_TEXT
+        // without splitting multi-byte UTF-8 across UCRT's 512B buffer.
+        std::string normalized;
+        normalized.reserve(s.size() + 64);
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '\n' && (i == 0 || s[i - 1] != '\r')) {
+                normalized += "\r\n";
+            } else {
+                normalized += s[i];
+            }
+        }
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, normalized.data(),
+                                       static_cast<int>(normalized.size()),
+                                       nullptr, 0);
+        if (wlen > 0) {
+            std::wstring wide(static_cast<size_t>(wlen), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, normalized.data(),
+                                static_cast<int>(normalized.size()),
+                                wide.data(), wlen);
+            // Chunk writes well under Windows' ~64KB WriteConsoleW limit
+            // without splitting a UTF-16 surrogate pair.
+            size_t pos = 0;
+            while (pos < wide.size()) {
+                size_t chunk = std::min<size_t>(16384, wide.size() - pos);
+                if (pos + chunk < wide.size()) {
+                    wchar_t last = wide[pos + chunk - 1];
+                    if (last >= 0xD800 && last <= 0xDBFF && chunk > 1) {
+                        --chunk;
+                    }
+                }
+                DWORD written = 0;
+                if (!WriteConsoleW(g_hout, wide.data() + pos,
+                                   static_cast<DWORD>(chunk), &written, nullptr) ||
+                    written == 0) {
+                    break;
+                }
+                pos += written;
+            }
+            return;
+        }
+    }
+#endif
+    std::cout.write(s.data(), static_cast<std::streamsize>(s.size()));
+    std::cout.flush();
+}
+
 static int codepoint_width(uint32_t cp) {
     if (cp == 0) return 0;
     if (is_indic_codepoint(cp)) return indic_codepoint_width(cp);
-#if defined(_WIN32) && defined(_MSC_VER) && !defined(__MINGW32__)
-    // MSVC has no wcwidth in its UCRT; use the compact approximation
-    // from platform.h instead (Indic code points never get here).
+#ifdef _WIN32
+    // Windows UCRT has no wcwidth; use mousiki_wcwidth() from platform.h.
     int w = mousiki_wcwidth(cp);
 #else
     int w = wcwidth(static_cast<wchar_t>(cp));

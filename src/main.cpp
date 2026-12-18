@@ -3,6 +3,11 @@
 #include "http_client.h"
 
 int main() {
+#ifdef _WIN32
+    if (!std::setlocale(LC_ALL, ".UTF8")) {
+        std::setlocale(LC_ALL, "");
+    }
+#else
     if (!std::setlocale(LC_ALL, "")) {
         std::setlocale(LC_ALL, "C.UTF-8");
     } else {
@@ -11,6 +16,7 @@ int main() {
             std::setlocale(LC_ALL, "C.UTF-8");
         }
     }
+#endif
 
     // Must happen before any thread could possibly make an HTTP call
     // (lyrics fetching runs on a background thread) -- libcurl's lazy

@@ -5,7 +5,7 @@
 
 #ifdef _WIN32
 
-#include <BaseTsd.h> // SSIZE_T -- shipped by both MSVC and MinGW-w64
+#include <basetsd.h> // SSIZE_T -- shipped by both MSVC and MinGW-w64
 
 // The POSIX-leaning code in this project says ssize_t. MinGW-w64 defines
 // it itself (same type, so this redefinition is a legal C++11 no-op
@@ -14,14 +14,14 @@ using ssize_t = SSIZE_T;
 
 #endif
 
-// Compact wcwidth approximation for MSVC, which has no wcwidth() in its
-// UCRT. Covers the ranges mousiki actually renders: control chars and
+// Compact wcwidth approximation for Windows (UCRT has no wcwidth()).
+// Covers the ranges mousiki actually renders: control chars and
 // combining marks get 0, East Asian Wide/Fullwidth + emoji get 2,
 // everything else 1. Indic scripts never reach this (indic_codepoint_
 // width() handles them upstream), and the box-drawing/braille art
 // (0x2500 and 0x2800 blocks) stays width 1 -- exactly what the UI
 // layout assumes.
-#if defined(_WIN32) && defined(_MSC_VER) && !defined(__MINGW32__)
+#ifdef _WIN32
 
 #include <cstdint>
 

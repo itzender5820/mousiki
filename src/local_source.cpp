@@ -1,4 +1,5 @@
 #include "local_source.h"
+#include "home_dir.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -20,11 +21,9 @@ std::vector<LocalTrack> LocalSource::scan(const std::vector<std::string>& custom
             roots.push_back(fs::path(cp));
         }
     } else {
-        const char* home = std::getenv("HOME");
-        if (home) {
-            roots.push_back(fs::path(home) / "Music");
-            roots.push_back(fs::path(home) / "disk" / "Music");
-        }
+        fs::path home = home_dir();
+        roots.push_back(home / "Music");
+        roots.push_back(home / "disk" / "Music");
     }
 
     if (roots.empty()) return tracks;

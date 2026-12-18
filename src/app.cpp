@@ -3617,7 +3617,7 @@ int App::run() {
                                2.0 * 3.14159265358979323846);
         }
 
-        std::cout << render_frame(term) << std::flush;
+        term.write_utf8(render_frame(term));
         // 25fps (was 12.5fps) — the 700ms waveform reveal animation only
         // got ~9 frames to work with at the old 80ms cadence, which
         // showed as a handful of visible ~11% jumps rather than a smooth

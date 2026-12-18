@@ -21,6 +21,12 @@ public:
     int rows() const;
     int cols() const;
 
+    // Writes a UTF-8 frame/control string to the terminal and flushes.
+    // On Windows console handles this converts to UTF-16 and uses
+    // WriteConsoleW directly so output never depends on stdout codepage
+    // or UCRT buffer-chunking.
+    void write_utf8(const std::string& s);
+
 private:
     bool raw_mode_active_ = false;
     void reassert_raw_mode(); // see poll_key()'s definition for why this exists

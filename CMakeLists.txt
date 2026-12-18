@@ -4,15 +4,21 @@ project(mousiki VERSION 0.1.0 LANGUAGES CXX C)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+if(WIN32)
+  # <cmath> only defines M_PI when this is set before it is included
+  # (Windows headers keep M_PI out of the default namespace).
+  add_compile_definitions(_USE_MATH_DEFINES)
+endif()
 if(MSVC)
   # Statically link the CRT so a shipped mousiki.exe runs on machines that
   # don't have the VC++ redistributable installed (the installer makes no
   # such promise). Pair with vcpkg's x64-windows-static triplet in CI so
   # libcurl/zlib end up using the same runtime.
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-  # <cmath> only defines M_PI when this is set before it is included
-  # (MSVC keeps M_PI out of the default namespace).
-  add_compile_definitions(_USE_MATH_DEFINES)
+  # Treat both source files and string-literal execution charset as UTF-8;
+  # without /utf-8, MSVC compiles \uXXXX box-drawing/braille/arrow escapes
+  # under CP1252, turning UI glyphs into '?' or invalid UTF-8 bytes.
+  add_compile_options(/utf-8)
 endif()
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)

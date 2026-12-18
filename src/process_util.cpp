@@ -11,8 +11,12 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <fcntl.h>
@@ -107,6 +111,9 @@ std::string ytdlp_binary() {
 // True if an executable called `name` is on PATH. Plain PATH walk -- no
 // shell involved, so no quoting concerns.
 static bool on_path(const char* name) {
+#ifdef _WIN32
+    return SearchPathW(nullptr, utf8_to_wide(name).c_str(), L".exe", 0, nullptr, nullptr) != 0;
+#else
     const char* path_env = std::getenv("PATH");
     if (!path_env) return false;
     std::stringstream ss(path_env);
@@ -117,6 +124,7 @@ static bool on_path(const char* name) {
         if (access(full.c_str(), X_OK) == 0) return true;
     }
     return false;
+#endif
 }
 
 std::string ytdlp_youtube_download_args() {
