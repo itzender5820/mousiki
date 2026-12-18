@@ -1,8 +1,8 @@
 #include "terminal_ui.h"
-#include "platform.h"
-#include "console_log.h"
 #include "indic_handler.h"
 #include "utf8_util.h"
+#include "platform.h"
+#include "console_log.h"
 #include <algorithm>
 #include <cstdint>
 #include <deque>
