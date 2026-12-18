@@ -1777,11 +1777,13 @@ void App::handle_key(int key) {
                 status_line_.clear();
             } else {
                 queue_add_selected();
+                status_line_ = "added to queue";
                 log_event("added to queue");
             }
             break;
         case 'd': // remove hovering queue item
             queue_remove_hovering();
+            status_line_ = "removed from queue";
             log_event("removed from queue");
             break;
         case 'm': case 'M': // cycle play mode: list -> repeat -> shuffle
@@ -1793,7 +1795,9 @@ void App::handle_key(int key) {
                 // Indexed 0=list,1=repeat,2=shuffle,3=stop,4=repeat queue,
                 // matching play_mode's own numbering (not cycle order).
                 static const char* mode_names[] = {"list", "repeat", "shuffle", "stop", "repeat queue"};
-                log_event(std::string("play mode: ") + mode_names[settings_.play_mode]);
+                std::string msg = "play mode: " + std::string(mode_names[settings_.play_mode]);
+                status_line_ = msg;
+                log_event(msg);
             }
             break;
         case 'k': case 'K': // refresh ui -- force a full redraw, for when a
@@ -1814,10 +1818,12 @@ void App::handle_key(int key) {
                 pre_mute_volume_ = player_.volume();
                 player_.set_volume(0);
                 muted_ = true;
+                status_line_ = "muted";
                 log_event("muted");
             } else {
                 player_.set_volume(pre_mute_volume_);
                 muted_ = false;
+                status_line_ = "unmuted";
                 log_event("unmuted");
             }
             break;
