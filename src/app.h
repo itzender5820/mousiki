@@ -8,22 +8,23 @@
 #include <unordered_map>
 #include <vector>
 
-#include "disk_art.h"
-#include "fft_visualizer.h"
-#include "local_source.h"
-#include "lyrics_fetcher.h"
-#include "metadata_probe.h"
-#include "native_duration.h"
-#include "online_source.h"
-#include "player.h"
-#include "settings.h"
-#include "snapshot.h"
-#include "sphere_visualizer.h"
-#include "streaming_pcm.h"
-#include "terminal_ui.h"
-#include "waveform.h"
-#include "youtube_source.h"
-#include "cache_manager.h"
+#include "frontend/artworks/disk_art.h"
+#include "frontend/visualizer/fft_visualizer.h"
+#include "backend/online_music/local_source.h"
+#include "backend/lyrics/lyrics_fetcher.h"
+#include "backend/metadata_probe/metadata_probe.h"
+#include "backend/audio_pipeline/native_duration.h"
+#include "backend/online_music/online_source.h"
+#include "backend/audio_pipeline/player.h"
+#include "common/settings.h"
+#include "backend/snapshot/snapshot.h"
+#include "frontend/visualizer/sphere_visualizer.h"
+#include "backend/audio_pipeline/streaming_pcm.h"
+#include "frontend/terminal_ui/terminal_ui.h"
+#include "frontend/progress_bar/waveform.h"
+#include "backend/online_music/youtube_source.h"
+#include "backend/cache_management/cache_manager.h"
+#include "backend/cache_management/quickstart_cache.h"
 
 namespace muisc {
 
@@ -67,8 +68,30 @@ private:
     ListSource pre_search_list_source_ = ListSource::Local;
     std::string pre_search_local_query_;
     std::string last_online_query_;
-    int local_sort_mode_ = 0; // 0=folder order, 1=title A-Z, 2=artist A-Z
     static constexpr int kListVisibleRows = 8; // the *maximum*/preferred list height when there's room for it
+
+    // --- dir v2 (A-Z directory explorer) --------------------------------
+    struct DirEntry {
+        bool is_dir = false;
+        std::string name;
+        fs::path path;             // directory path (is_dir) or audio file path (!is_dir)
+        std::string folder_artist; // fallback artist for file entries
+        int song_count = 0;        // recursive count for directory entries
+        double total_duration_sec = 0.0; // sum of known durations for directory entries
+        double duration_sec = -1.0;      // file duration (-1 if unknown)
+    };
+    struct DirHistoryFrame {
+        std::string path;
+        int selected = 0;
+        int scroll = 0;
+    };
+    std::string dir_current_path_; // empty = virtual "root/"
+    std::vector<DirEntry> dir_entries_;
+    std::vector<DirHistoryFrame> dir_history_;
+    bool is_dir_v2_active() const;
+    void rebuild_dir_entries();
+    void open_selected_dir_entry();
+    void go_back_dir();
 
     // --- terminal-height awareness --------------------------------------
     // The render loop used to only ever look at term.cols() (see the
@@ -107,6 +130,64 @@ private:
     std::atomic<bool> row_meta_resolver_started_{false};
     void launch_row_meta_resolver();
 
+    struct PendingLoad {
+        bool success = false;
+        std::string title, artist, location_label, error;
+        fs::path path;
+        std::shared_ptr<StreamingPcm> pcm;
+        size_t total_sec = 0;
+        TrackMetadata metadata;
+        bool is_local = true;   // for snapshot/resume identity -- which of path/video_id is authoritative
+        std::string video_id;   // valid if !is_local
+    };
+
+    // --- quickstart cache & 7s instant-resume clip ----------------------
+    std::vector<QuickstartEntry> quickstart_entries_;
+    std::atomic<bool> quickstart_dirty_{false};
+    std::chrono::steady_clock::time_point startup_spinner_start_;
+    bool session_restored_ = false;
+    bool startup_scan_finalized_ = false;
+    bool startup_user_interacted_ = false;
+    int startup_removed_count_ = 0;
+    int startup_added_count_ = 0;
+
+    bool clip_active_ = false;
+    double clip_base_sec_ = 0.0;
+    bool handoff_in_progress_ = false;
+    bool handoff_skip_when_ready_ = false;
+    std::shared_ptr<StreamingPcm> handoff_pcm_;
+    TrackMetadata handoff_metadata_;
+    fs::path handoff_path_;
+    size_t handoff_total_sec_ = 0;
+    bool handoff_is_local_ = true;
+    std::string handoff_video_id_;
+    std::string handoff_title_;
+    std::atomic<int> handoff_gen_{0};
+    std::mutex handoff_mutex_;
+    std::atomic<bool> handoff_load_ready_{false};
+    std::atomic<bool> handoff_missing_ready_{false};
+    PendingLoad pending_handoff_;
+    std::string handoff_missing_title_;
+    std::thread handoff_thread_;
+
+    std::thread startup_scan_thread_;
+    std::mutex startup_mutex_;
+    std::atomic<bool> startup_stop_{false};
+    std::atomic<bool> startup_scan_done_{false};
+    std::vector<std::string> pending_startup_removed_;
+    std::vector<QuickstartEntry> pending_startup_updated_;
+    std::vector<std::pair<LocalTrack, QuickstartEntry>> pending_startup_added_;
+    void launch_startup_scan_async();
+    void poll_startup_scan();
+    void persist_quickstart_cache();
+    void save_resume_clip();
+    void start_from_quickstart_clip(const QuickstartClip& clip);
+    void launch_clip_handoff_async(const QuickstartClip& clip);
+    void poll_clip_handoff();
+    void cancel_clip_handoff();
+    void handle_missing_handoff_track(const std::string& title);
+    double current_elapsed_sec() const;
+
     // --- queue ---
     std::vector<QueueItem> queue_;
     int queue_selected_ = 0;   // cursor/"hovering" row, only meaningful once queue_focus_ has been used
@@ -121,7 +202,9 @@ private:
     std::string current_video_id_;  // valid when !current_is_local_
     TrackMetadata metadata_;
     std::vector<float> waveform_envelope_;
-    std::chrono::steady_clock::time_point waveform_reveal_start_;
+    std::vector<int> waveform_display_levels_;
+    float waveform_reveal_front_ = 0.0f;
+    float waveform_decoded_fraction_ = 0.0f;
     bool waveform_ready_ = false;
     std::shared_ptr<StreamingPcm> current_pcm_;
     size_t total_sec_ = 0;
@@ -230,10 +313,10 @@ private:
     bool autosave_pulse_active_ = false;
     static constexpr double kAutosavePulseSeconds = 1.2;
     SnapshotData build_snapshot() const;
-    // Applies a loaded snapshot: queue, play_mode, mute/volume, and kicks
-    // off loading the saved "now playing" track at resume_start_sec_.
+    // Applies a loaded snapshot: queue, play_mode, mute/volume, and optionally
+    // kicks off loading the saved "now playing" track at resume_start_sec_.
     // Called once at startup, before the render loop starts.
-    void restore_snapshot(const SnapshotData& snap);
+    void restore_snapshot(const SnapshotData& snap, bool load_track = true);
     // Called every frame from run(); saves (and pulses the indicator)
     // once settings_.autosave_delay_sec has elapsed since the last save.
     void maybe_autosave();
@@ -311,16 +394,6 @@ private:
     std::vector<std::string> build_retry_lyrics_panel() const; // fixed-width, fixed-height lines for draw_floating_panel()
 
     // --- async track loading ---
-    struct PendingLoad {
-        bool success = false;
-        std::string title, artist, location_label, error;
-        fs::path path;
-        std::shared_ptr<StreamingPcm> pcm;
-        size_t total_sec = 0;
-        TrackMetadata metadata;
-        bool is_local = true;   // for snapshot/resume identity -- which of path/video_id is authoritative
-        std::string video_id;   // valid if !is_local
-    };
     std::thread load_thread_;
     std::mutex load_mutex_;
     std::atomic<bool> load_ready_{false};
@@ -330,7 +403,7 @@ private:
     std::thread device_thread_;
     std::mutex device_mutex_;
     std::atomic<int> device_gen_{0}; // incremented each launch; stale threads abort when their gen != current
-    void launch_device_play_async();
+    void launch_device_play_async(bool start_paused = false);
 
     PendingLoad pending_load_;
     void launch_load_async(fs::path local_path, std::string title, std::string artist,
@@ -339,12 +412,20 @@ private:
     static void write_load_timing_log(const std::string& title, bool is_local, double t_resolve,
                                        double t_probe, double t_total, const std::string& error);
 
-    // --- deferred mini-waveform pass ---
+    // --- incremental / deferred mini-waveform pass ---
     std::mutex waveform_mutex_;
     std::atomic<bool> waveform_pending_ready_{false};
-    std::atomic<int> waveform_epoch_{0}; // incremented on each recompute; stale threads discard their result
+    std::atomic<int> waveform_epoch_{0}; // incremented on new load or recompute; stale threads discard
     std::vector<float> pending_waveform_envelope_;
+    float pending_waveform_fraction_ = 0.0f;
+    int pending_waveform_epoch_ = 0;
+    std::shared_ptr<StreamingPcm> pending_waveform_pcm_;
+    void publish_waveform_update(const std::shared_ptr<StreamingPcm>& pcm, int epoch,
+                                 std::vector<float> envelope, float decoded_fraction);
+    void reset_waveform_state();
     void poll_pending_waveform();
+    void advance_waveform_animation(int wave_w);
+    int progress_wave_width(int total_width) const;
 
     // --- async online search ---
     std::thread search_thread_;

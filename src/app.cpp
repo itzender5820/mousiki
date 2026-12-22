@@ -1,5 +1,6 @@
 #include "app.h"
-#include "console_log.h"
+#include "common/logging/console_log.h"
+#include "frontend/terminal_ui/lyrics_renderer.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -15,6 +16,8 @@
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
+
+#include <unordered_set>
 
 namespace muisc {
 
@@ -191,147 +194,57 @@ const char* fft_glyph(int level) {
 // it's `static` (file-local) so it isn't reachable from here.
 
 
-std::vector<std::string> render_lyric_line_wrapped(const LyricLine& line, double elapsed, int width,
-                                                     bool is_active, const Settings& settings) {
-    struct W { std::string text; double t; bool has_ts; };
-    std::vector<W> words;
-    if (!line.words.empty()) {
-        for (const auto& wt : line.words) words.push_back({wt.second, wt.first, true});
-    } else {
-        std::istringstream iss(line.full_text);
-        std::string w;
-        while (iss >> w) words.push_back({w, line.start_time, false});
+// Lyric wrapping, multi-agent alignment, and multi-progression rendering live
+// in src/frontend/terminal_ui/lyrics_renderer.{h,cpp}.
+
+std::string truncate_dots(const std::string& s, int width) {
+    if (width <= 0) return "";
+    if (display_width(s) <= width) return s;
+    if (width <= 2) return utf8_take(s, width);
+    return utf8_take(s, width - 2) + "..";
+}
+
+std::string build_dashed_rule(int inner_w, const std::string& header) {
+    if (inner_w <= 0) return "";
+    std::string s;
+    if (!header.empty()) {
+        s = "- " + header + " ";
+        int used = display_width(s);
+        if (used >= inner_w) return truncate_dots(s, inner_w);
+        bool dash = true;
+        while (used < inner_w) {
+            s += dash ? '-' : ' ';
+            dash = !dash;
+            ++used;
+        }
+        return s;
     }
-    if (words.empty() || width <= 0) return {std::string(std::max(0, width), ' ')};
-
-    std::vector<std::vector<W>> rows;
-    std::vector<W> cur;
-    int cur_len = 0;
-    for (auto& w : words) {
-        std::string remain = w.text;
-        while (!remain.empty()) {
-            int r_wlen = display_width(remain);
-            int available = cur.empty() ? width : (width - cur_len - 1);
-            
-            if (r_wlen <= available) {
-                cur.push_back({remain, w.t, w.has_ts});
-                cur_len += (cur.empty() ? r_wlen : 1 + r_wlen);
-                break;
-            }
-            
-            if (!cur.empty()) {
-                rows.push_back(cur);
-                cur.clear();
-                cur_len = 0;
-                continue; // retry fitting on a new line
-            }
-            
-            // The word exceeds the full width of a line, must split it.
-            std::string chunk = utf8_take(remain, width);
-            if (chunk.empty()) {
-                // Failsafe: width is too small (e.g., 1) to fit a wide character (width 2).
-                // Force-take 2 columns so we at least make progress (1 grapheme cluster).
-                chunk = utf8_take(remain, 2);
-            }
-            
-            cur.push_back({chunk, w.t, w.has_ts});
-            rows.push_back(cur);
-            cur.clear();
-            cur_len = 0;
-            remain = remain.substr(chunk.size());
-        }
+    bool dash = true;
+    for (int i = 0; i < inner_w; ++i) {
+        s += dash ? '-' : ' ';
+        dash = !dash;
     }
-    if (!cur.empty()) rows.push_back(cur);
+    return s;
+}
 
-    std::vector<std::string> out;
-    for (auto& row : rows) {
-        std::vector<std::string> mapped_words;
-        int plain_len = 0;
-        for (size_t i = 0; i < row.size(); ++i) {
-            std::string mapped = apply_font_map(row[i].text, settings.font_map);
-            mapped_words.push_back(mapped);
-            plain_len += display_width(mapped);
-            if (i > 0) plain_len += 1;
-        }
-        int total_pad = std::max(0, width - plain_len);
-        int left_pad, right_pad;
-        if (settings.lyrics_alignment == 1) { left_pad = 0; right_pad = total_pad; }           // left
-        else if (settings.lyrics_alignment == 2) { left_pad = total_pad; right_pad = 0; }       // right
-        else { left_pad = total_pad / 2; right_pad = total_pad - left_pad; }                    // center (default)
+std::string format_two_digit_idx(int one_based) {
+    if (one_based < 10) return "0" + std::to_string(one_based);
+    return std::to_string(one_based);
+}
 
-        // Word-level karaoke highlight: find the word currently being sung
-        // (the last word whose timestamp has passed but the *next* one
-        // hasn't) and render just that one underlined on top of the
-        // normal active-word color -- gives the highlight a moving
-        // "leading edge" instead of every already-sung word looking
-        // identical. (A continuous per-frame pulse used to live here too,
-        // applied to whole line-synced-only lines with no way to turn it
-        // off -- removed; that wasn't requested and had no toggle.)
-        int currently_singing = -1;
-        for (size_t i = 0; i < row.size(); ++i) {
-            if (is_active && row[i].has_ts && row[i].t <= elapsed) currently_singing = static_cast<int>(i);
-        }
-        const char* kUnderline = "\x1b[4m";
+std::string canonical_dir_key(const fs::path& p) {
+    std::error_code ec;
+    fs::path c = fs::canonical(p, ec);
+    return ec ? p.lexically_normal().string() : c.string();
+}
 
-        std::string s(left_pad, ' ');
-        std::string word_ansi = ansi_for(settings.active_word_color) + bg_ansi_for(settings.active_word_bg_color);
-        std::string active_line_ansi = ansi_for(settings.active_line_color) + bg_ansi_for(settings.active_line_bg_color);
-        std::string inactive_ansi = ansi_for(settings.inactive_line_color) + bg_ansi_for(settings.inactive_line_bg_color);
-        // Word-by-word / letter-by-letter modes hide not-yet-sung words in
-        // the active line entirely (blanked to spaces, same width, so the
-        // alignment doesn't jump around) instead of showing them in the
-        // active-line color right away -- that's the actual "progressive
-        // reveal" that was asked for, as opposed to the old always-fully-
-        // visible line with just a moving color highlight.
-        bool progressive = is_active && (settings.lyrics_animation == 1 || settings.lyrics_animation == 2);
-        for (size_t i = 0; i < row.size(); ++i) {
-            if (i > 0) s += ' ';
-            bool sung = is_active && row[i].has_ts && row[i].t <= elapsed;
-            bool no_word_ts_but_active = is_active && !row[i].has_ts;
-            bool is_current = sung && static_cast<int>(i) == currently_singing;
-            if (is_current && settings.lyrics_animation == 2) {
-                // Letter-by-letter: interpolate how many characters of the
-                // CURRENT word are revealed so far. Prefer the next word's
-                // timestamp (within this wrapped row) as the end bound; if
-                // this is the last word in the row (no next timestamp to
-                // interpolate toward), fall back to the previous word's
-                // pace instead of just popping the whole word in at once --
-                // that "spawns out of nowhere" look was the bug. With no
-                // timing context at all (a single-word line), use a
-                // reasonable fixed pace.
-                std::string full = mapped_words[i];
-                int nchars = display_width(full);
-                double dur = -1.0;
-                if (i + 1 < row.size() && row[i + 1].has_ts && row[i + 1].t > row[i].t) {
-                    dur = row[i + 1].t - row[i].t;
-                } else if (i > 0 && row[i - 1].has_ts && row[i].t > row[i - 1].t) {
-                    dur = row[i].t - row[i - 1].t;
-                } else {
-                    dur = 0.4;
-                }
-                double frac = std::clamp((elapsed - row[i].t) / dur, 0.0, 1.0);
-                int revealed = static_cast<int>(frac * nchars);
-                std::string shown = utf8_take(full, revealed);
-                int hidden_cols = display_width(full) - display_width(shown);
-                s += word_ansi + kUnderline + shown + "\x1b[0m" + std::string(std::max(0, hidden_cols), ' ');
-            } else if (is_current) {
-                s += word_ansi + kUnderline + mapped_words[i] + "\x1b[0m";
-            } else if (sung) {
-                s += word_ansi + mapped_words[i] + "\x1b[0m";
-            } else if (progressive && row[i].has_ts) {
-                s += std::string(display_width(mapped_words[i]), ' '); // not sung yet -- hidden, not just dimmed
-            } else if (no_word_ts_but_active) {
-                s += active_line_ansi + mapped_words[i] + "\x1b[0m";
-            } else if (is_active) {
-                s += active_line_ansi + mapped_words[i] + "\x1b[0m";
-            } else {
-                s += inactive_ansi + mapped_words[i] + "\x1b[0m";
-            }
-        }
-        s += std::string(right_pad, ' ');
-        out.push_back(s);
-    }
-    return out;
+bool path_has_dir_prefix(const std::string& full_canon, const std::string& dir_canon, std::string& rel_out) {
+    if (dir_canon.empty()) return false;
+    std::string prefix = (dir_canon.back() == '/') ? dir_canon : (dir_canon + "/");
+    if (full_canon.size() <= prefix.size()) return false;
+    if (full_canon.compare(0, prefix.size(), prefix) != 0) return false;
+    rel_out = full_canon.substr(prefix.size());
+    return true;
 }
 
 } // namespace
@@ -351,29 +264,648 @@ App::App() {
                                         cache_dir_str) != settings_.local_music_paths.end();
     if (!cache_dir_present) settings_.local_music_paths.push_back(cache_dir_str);
 
-    all_local_tracks_ = local_source_.scan(settings_.local_music_paths);
+    // Load quickstart cache instantly so frame 1 renders without waiting on
+    // recursive filesystem scans (especially slow on Android FUSE /sdcard).
+    std::vector<QuickstartEntry> cached;
+    if (load_quickstart_cache(cached)) {
+        quickstart_entries_ = std::move(cached);
+        all_local_tracks_.reserve(quickstart_entries_.size());
+        std::lock_guard<std::mutex> lk(row_meta_mutex_);
+        for (const auto& e : quickstart_entries_) {
+            all_local_tracks_.push_back({e.title, fs::path(e.path), e.folder});
+            if (e.duration_sec > 0.0 || !e.artist.empty()) {
+                if (row_meta_cache_.size() < 4096) {
+                    row_meta_cache_[e.path] = {e.artist, e.duration_sec};
+                }
+            }
+        }
+    }
     local_view_ = all_local_tracks_;
-    launch_row_meta_resolver();
+}
+
+void App::launch_startup_scan_async() {
+    std::vector<std::string> scan_paths = settings_.local_music_paths;
+    std::vector<QuickstartEntry> initial_cache = quickstart_entries_;
+    startup_stop_.store(false, std::memory_order_relaxed);
+    startup_scan_done_.store(false, std::memory_order_relaxed);
+
+    startup_scan_thread_ = std::thread([this, scan_paths = std::move(scan_paths),
+                                          initial_cache = std::move(initial_cache)]() {
+        std::unordered_set<std::string> verified_canon;
+        std::unordered_map<std::string, size_t> final_index_by_canon;
+        std::vector<QuickstartEntry> final_entries;
+        final_entries.reserve(initial_cache.size());
+
+        // Phase A: double-check cached entries first so deleted tracks vanish
+        // dynamically while the rest of the library finishes scanning.
+        for (auto entry : initial_cache) {
+            if (startup_stop_.load(std::memory_order_relaxed)) return;
+            uint64_t cur_size = 0;
+            int64_t cur_mtime = 0;
+            if (!stat_file_sig(entry.path, cur_size, cur_mtime)) {
+                std::lock_guard<std::mutex> lk(startup_mutex_);
+                pending_startup_removed_.push_back(entry.path);
+                continue;
+            }
+
+            std::error_code cec;
+            fs::path canon = fs::canonical(entry.path, cec);
+            std::string canon_key = cec ? entry.path : canon.string();
+            if (!verified_canon.insert(canon_key).second) {
+                std::lock_guard<std::mutex> lk(startup_mutex_);
+                pending_startup_removed_.push_back(entry.path);
+                continue;
+            }
+
+            bool sig_changed = (cur_size != entry.file_size || cur_mtime != entry.mtime_sec);
+            if (sig_changed || entry.duration_sec <= 0.0) {
+                uint32_t d = probe_duration_native(entry.path);
+                if (sig_changed) {
+                    entry.duration_sec = d > 0 ? static_cast<double>(d) : -1.0;
+                    entry.artist.clear();
+                } else if (d > 0) {
+                    entry.duration_sec = static_cast<double>(d);
+                }
+                entry.file_size = cur_size;
+                entry.mtime_sec = cur_mtime;
+                std::lock_guard<std::mutex> lk(startup_mutex_);
+                pending_startup_updated_.push_back(entry);
+            }
+
+            final_index_by_canon[canon_key] = final_entries.size();
+            final_entries.push_back(std::move(entry));
+        }
+
+        // Phase B: stream-scan configured directories for new tracks and track
+        // which cached canonical paths are still within configured roots.
+        std::unordered_set<std::string> seen_in_scan_canon;
+        local_source_.scan_incremental(
+            scan_paths,
+            [&](LocalTrack t) {
+                std::error_code cec;
+                fs::path canon = fs::canonical(t.path, cec);
+                std::string canon_key = cec ? t.path.string() : canon.string();
+                seen_in_scan_canon.insert(canon_key);
+
+                if (verified_canon.count(canon_key)) return;
+                verified_canon.insert(canon_key);
+
+                uint64_t sz = 0;
+                int64_t mt = 0;
+                stat_file_sig(t.path, sz, mt);
+                uint32_t d = probe_duration_native(t.path);
+                QuickstartEntry entry;
+                entry.path = t.path.string();
+                entry.title = t.title;
+                entry.folder = t.folder_artist;
+                entry.duration_sec = d > 0 ? static_cast<double>(d) : -1.0;
+                entry.file_size = sz;
+                entry.mtime_sec = mt;
+
+                final_index_by_canon[canon_key] = final_entries.size();
+                final_entries.push_back(entry);
+
+                std::lock_guard<std::mutex> lk(startup_mutex_);
+                pending_startup_added_.emplace_back(std::move(t), std::move(entry));
+            },
+            &startup_stop_);
+
+        if (startup_stop_.load(std::memory_order_relaxed)) return;
+
+        // Drop cached entries that belong to paths removed from LocalMusicPath.
+        std::vector<QuickstartEntry> kept;
+        kept.reserve(final_entries.size());
+        std::vector<std::string> pruned;
+        for (const auto& entry : final_entries) {
+            std::error_code cec;
+            fs::path canon = fs::canonical(entry.path, cec);
+            std::string canon_key = cec ? entry.path : canon.string();
+            if (seen_in_scan_canon.count(canon_key)) {
+                kept.push_back(entry);
+            } else {
+                pruned.push_back(entry.path);
+            }
+        }
+        if (!pruned.empty()) {
+            std::lock_guard<std::mutex> lk(startup_mutex_);
+            for (auto& rp : pruned) pending_startup_removed_.push_back(std::move(rp));
+        }
+
+        save_quickstart_cache(kept);
+        startup_scan_done_.store(true, std::memory_order_release);
+    });
+}
+
+void App::poll_startup_scan() {
+    std::vector<std::string> removed;
+    std::vector<QuickstartEntry> updated;
+    std::vector<std::pair<LocalTrack, QuickstartEntry>> added;
+    {
+        std::lock_guard<std::mutex> lk(startup_mutex_);
+        if (!pending_startup_removed_.empty()) removed.swap(pending_startup_removed_);
+        if (!pending_startup_updated_.empty()) updated.swap(pending_startup_updated_);
+        if (!pending_startup_added_.empty()) added.swap(pending_startup_added_);
+    }
+
+    bool list_changed = false;
+    if (!removed.empty()) {
+        std::unordered_set<std::string> rem_set(removed.begin(), removed.end());
+        auto before = all_local_tracks_.size();
+        all_local_tracks_.erase(
+            std::remove_if(all_local_tracks_.begin(), all_local_tracks_.end(),
+                           [&](const LocalTrack& t) { return rem_set.count(t.path.string()) > 0; }),
+            all_local_tracks_.end());
+        quickstart_entries_.erase(
+            std::remove_if(quickstart_entries_.begin(), quickstart_entries_.end(),
+                           [&](const QuickstartEntry& e) { return rem_set.count(e.path) > 0; }),
+            quickstart_entries_.end());
+        {
+            std::lock_guard<std::mutex> lk(row_meta_mutex_);
+            for (const auto& p : removed) row_meta_cache_.erase(p);
+        }
+        if (all_local_tracks_.size() != before) {
+            startup_removed_count_ += static_cast<int>(before - all_local_tracks_.size());
+            list_changed = true;
+        }
+    }
+
+    if (!updated.empty()) {
+        std::unordered_map<std::string, size_t> idx_map;
+        idx_map.reserve(quickstart_entries_.size());
+        for (size_t i = 0; i < quickstart_entries_.size(); ++i) {
+            idx_map[quickstart_entries_[i].path] = i;
+        }
+        std::lock_guard<std::mutex> lk(row_meta_mutex_);
+        for (const auto& e : updated) {
+            auto it = idx_map.find(e.path);
+            if (it != idx_map.end()) quickstart_entries_[it->second] = e;
+            if (e.duration_sec > 0.0 || !e.artist.empty()) {
+                if (row_meta_cache_.size() < 4096 || row_meta_cache_.count(e.path)) {
+                    row_meta_cache_[e.path] = {e.artist, e.duration_sec};
+                }
+            } else {
+                row_meta_cache_.erase(e.path);
+            }
+        }
+    }
+
+    if (!added.empty()) {
+        std::unordered_set<std::string> have;
+        have.reserve(all_local_tracks_.size() + added.size());
+        for (const auto& t : all_local_tracks_) have.insert(t.path.string());
+        std::lock_guard<std::mutex> lk(row_meta_mutex_);
+        for (auto& [t, e] : added) {
+            if (!have.insert(t.path.string()).second) continue;
+            all_local_tracks_.push_back(std::move(t));
+            if (e.duration_sec > 0.0) {
+                if (row_meta_cache_.size() < 4096) {
+                    row_meta_cache_[e.path] = {e.artist, e.duration_sec};
+                }
+            }
+            quickstart_entries_.push_back(std::move(e));
+            ++startup_added_count_;
+            list_changed = true;
+        }
+    }
+
+    if (list_changed) {
+        if (list_source_ == ListSource::Local) {
+            int prev_sel = selected_;
+            int prev_scroll = scroll_;
+            refresh_local_view();
+            if (is_dir_v2_active()) {
+                rebuild_dir_entries();
+                if (!dir_entries_.empty()) {
+                    selected_ = std::clamp(prev_sel, 0, static_cast<int>(dir_entries_.size()) - 1);
+                    scroll_ = std::clamp(prev_scroll, 0, selected_);
+                }
+            } else if (!local_view_.empty()) {
+                selected_ = std::clamp(prev_sel, 0, static_cast<int>(local_view_.size()) - 1);
+                scroll_ = std::clamp(prev_scroll, 0, selected_);
+            }
+        } else {
+            // Keep online view selection untouched while updating local cache view.
+            local_view_ = filter_and_rank_local(last_local_query_);
+            if (!folder_filter_.empty()) {
+                std::vector<LocalTrack> filtered;
+                filtered.reserve(local_view_.size());
+                for (auto& t : local_view_) {
+                    if (t.path.parent_path().string() == folder_filter_) filtered.push_back(t);
+                }
+                local_view_ = std::move(filtered);
+            }
+        }
+    }
+
+    if (!startup_scan_finalized_ && startup_scan_done_.load(std::memory_order_acquire)) {
+        startup_scan_finalized_ = true;
+        ConsoleLog::instance().log_basic(
+            "quickstart: " + std::to_string(all_local_tracks_.size()) + " tracks ready (removed " +
+            std::to_string(startup_removed_count_) + ", added " +
+            std::to_string(startup_added_count_) + ")");
+        launch_row_meta_resolver();
+        if (handoff_skip_when_ready_) {
+            handoff_skip_when_ready_ = false;
+            if (!startup_user_interacted_ && !has_track_ && !load_in_progress_.load()) {
+                if (!queue_.empty()) {
+                    play_next_from_queue();
+                } else if (!local_view_.empty()) {
+                    selected_ = 0;
+                    start_local_track(local_view_[0]);
+                }
+            }
+        } else if (!session_restored_ && !startup_user_interacted_ && !has_track_ &&
+                   !load_in_progress_.load() && !local_view_.empty()) {
+            selected_ = 0;
+            start_local_track(local_view_[0]);
+        }
+    }
+}
+
+void App::persist_quickstart_cache() {
+    std::vector<QuickstartEntry> entries = quickstart_entries_;
+    {
+        std::lock_guard<std::mutex> lk(row_meta_mutex_);
+        for (auto& e : entries) {
+            auto it = row_meta_cache_.find(e.path);
+            if (it == row_meta_cache_.end()) continue;
+            if (it->second.duration_sec > 0.0) e.duration_sec = it->second.duration_sec;
+            if (!it->second.artist.empty()) e.artist = it->second.artist;
+        }
+    }
+    save_quickstart_cache(entries);
+}
+
+double App::current_elapsed_sec() const {
+    return has_track_ ? (clip_base_sec_ + player_.poll_elapsed()) : 0.0;
+}
+
+void App::cancel_clip_handoff() {
+    ++handoff_gen_;
+    clip_active_ = false;
+    clip_base_sec_ = 0.0;
+    handoff_in_progress_ = false;
+    handoff_skip_when_ready_ = false;
+    handoff_pcm_.reset();
+    handoff_load_ready_.store(false, std::memory_order_relaxed);
+    handoff_missing_ready_.store(false, std::memory_order_relaxed);
+}
+
+void App::save_resume_clip() {
+    if (!settings_.autosave_enabled || !has_track_ || !current_pcm_) {
+        delete_quickstart_clip();
+        return;
+    }
+
+    const int sr = current_pcm_->sample_rate > 0 ? current_pcm_->sample_rate : 44100;
+    const double elapsed_in_pcm = std::max(0.0, player_.poll_elapsed());
+    const size_t start_frame = static_cast<size_t>(elapsed_in_pcm * sr);
+    const size_t avail = current_pcm_->available.load(std::memory_order_acquire);
+    if (start_frame >= avail) {
+        delete_quickstart_clip();
+        return;
+    }
+
+    const size_t max_frames = static_cast<size_t>(kQuickstartClipSeconds * sr);
+    const size_t count = std::min(max_frames, avail - start_frame);
+    if (count == 0) {
+        delete_quickstart_clip();
+        return;
+    }
+
+    QuickstartClip clip;
+    clip.sample_rate = sr;
+    clip.start_sec = current_elapsed_sec();
+    clip.total_sec = static_cast<uint64_t>(total_sec_);
+    clip.is_local = current_is_local_;
+    clip.path = current_path_.string();
+    clip.video_id = current_video_id_;
+    clip.title = metadata_.name;
+    clip.artist = metadata_.artist;
+    clip.location = metadata_.location;
+    clip.format = metadata_.format;
+    clip.sampling = metadata_.sampling;
+    clip.file_size = metadata_.file_size;
+    clip.year = metadata_.year;
+    clip.samples.assign(current_pcm_->data.begin() + static_cast<ptrdiff_t>(start_frame),
+                        current_pcm_->data.begin() + static_cast<ptrdiff_t>(start_frame + count));
+    if (save_quickstart_clip(clip)) {
+        ConsoleLog::instance().log_basic(
+            "quickstart: cached " +
+            std::to_string(static_cast<int>((count * 10) / sr) / 10) + "." +
+            std::to_string(static_cast<int>((count * 10) / sr) % 10) + "s resume clip");
+    }
+}
+
+void App::start_from_quickstart_clip(const QuickstartClip& clip) {
+    cancel_clip_handoff();
+
+    auto clip_pcm = std::make_shared<StreamingPcm>();
+    clip_pcm->sample_rate = clip.sample_rate > 0 ? clip.sample_rate : 44100;
+    clip_pcm->data.reserve(clip.samples.size());
+    clip_pcm->append(clip.samples.data(), clip.samples.size());
+    // Leave decode_done=false so Player emits silence rather than firing
+    // finished_ prematurely if the full track takes slightly longer to catch up.
+
+    current_pcm_ = std::move(clip_pcm);
+    has_track_ = true;
+    clip_active_ = true;
+    clip_base_sec_ = std::max(0.0, clip.start_sec);
+    current_is_local_ = clip.is_local;
+    current_path_ = fs::path(clip.path);
+    current_video_id_ = clip.video_id;
+    total_sec_ = static_cast<size_t>(clip.total_sec);
+    metadata_ = TrackMetadata{};
+    metadata_.name = clip.title;
+    metadata_.artist = clip.artist.empty() ? "-" : clip.artist;
+    metadata_.location = clip.location.empty() ? "-" : clip.location;
+    metadata_.format = clip.format.empty() ? "-" : clip.format;
+    metadata_.sampling = clip.sampling.empty() ? "-" : clip.sampling;
+    metadata_.file_size = clip.file_size.empty() ? "-" : clip.file_size;
+    metadata_.year = clip.year.empty() ? "-" : clip.year;
+    metadata_.duration_sec = static_cast<double>(clip.total_sec);
+    player_.clear_finished();
+    reset_waveform_state();
+    ++waveform_epoch_;
+    last_lyrics_status_.clear();
+    fft_.reset();
+    resume_start_sec_ = 0.0;
+    session_restored_ = true;
+
+    launch_device_play_async(false);
+    launch_lyrics_fetch(metadata_.name, metadata_.artist == "-" ? "" : metadata_.artist,
+                        current_path_);
+    log_event("quickstart: playing cached 7s intro for " + metadata_.name);
+
+    launch_clip_handoff_async(clip);
+}
+
+void App::launch_clip_handoff_async(const QuickstartClip& clip) {
+    if (handoff_thread_.joinable()) handoff_thread_.detach();
+    int my_gen = handoff_gen_.load();
+    handoff_in_progress_ = true;
+    handoff_load_ready_.store(false, std::memory_order_relaxed);
+    handoff_missing_ready_.store(false, std::memory_order_relaxed);
+
+    handoff_thread_ = std::thread([this, clip, my_gen]() {
+        fs::path path(clip.path);
+        std::string title = clip.title;
+        std::string artist = clip.artist == "-" ? "" : clip.artist;
+        std::string location = clip.location;
+
+        if (clip.is_local) {
+            std::error_code ec;
+            if (clip.path.empty() || !fs::exists(path, ec) || !fs::is_regular_file(path, ec)) {
+                if (my_gen != handoff_gen_.load()) return;
+                std::lock_guard<std::mutex> lk(handoff_mutex_);
+                handoff_missing_title_ = title.empty() ? "track" : title;
+                handoff_missing_ready_.store(true, std::memory_order_release);
+                return;
+            }
+        } else {
+            if (clip.video_id.empty()) {
+                if (my_gen != handoff_gen_.load()) return;
+                std::lock_guard<std::mutex> lk(handoff_mutex_);
+                handoff_missing_title_ = title.empty() ? "track" : title;
+                handoff_missing_ready_.store(true, std::memory_order_release);
+                return;
+            }
+            std::string err;
+            auto resolved = youtube_.resolve_by_id(clip.video_id, title, artist, &err);
+            if (my_gen != handoff_gen_.load()) return;
+            if (!resolved) {
+                std::lock_guard<std::mutex> lk(handoff_mutex_);
+                handoff_missing_title_ = title.empty() ? "track" : title;
+                handoff_missing_ready_.store(true, std::memory_order_release);
+                return;
+            }
+            path = resolved->cached_path;
+            title = resolved->title;
+            artist = resolved->artist;
+        }
+
+        if (my_gen != handoff_gen_.load()) return;
+        PendingLoad pl;
+        pl.path = path;
+        pl.title = title;
+        pl.artist = artist;
+        pl.location_label = location;
+        pl.is_local = clip.is_local;
+        pl.video_id = clip.video_id;
+        pl.metadata = probe_metadata(path, title, artist, location);
+        if (clip.is_local) {
+            if (!pl.metadata.name.empty() && pl.metadata.name != "-") pl.title = pl.metadata.name;
+            if (!pl.metadata.artist.empty() && pl.metadata.artist != "-") pl.artist = pl.metadata.artist;
+        }
+        double duration = pl.metadata.duration_sec;
+        if (duration <= 0.0) {
+            uint32_t native_dur = probe_duration_native(path);
+            duration = native_dur > 0 ? static_cast<double>(native_dur) : probe_duration_seconds(path);
+        }
+        pl.total_sec = duration > 0.0 ? static_cast<size_t>(duration) : static_cast<size_t>(clip.total_sec);
+        pl.pcm = std::make_shared<StreamingPcm>();
+        pl.pcm->reserve_for_seconds(duration > 0.0 ? duration : std::max(300.0, clip.start_sec + kQuickstartClipSeconds), 44100);
+        pl.success = true;
+
+        if (my_gen != handoff_gen_.load()) return;
+        {
+            std::lock_guard<std::mutex> lk(handoff_mutex_);
+            pending_handoff_ = pl;
+            handoff_load_ready_.store(true, std::memory_order_release);
+        }
+
+        std::shared_ptr<StreamingPcm> pcm = pl.pcm;
+        fs::path decode_path = path;
+        bool waveform_smooth = settings_.waveform_smooth;
+        int my_wf_epoch = waveform_epoch_.load();
+        size_t est_frames = (pl.total_sec > 0)
+                                ? pl.total_sec * static_cast<size_t>(std::max(1, pcm->sample_rate))
+                                : 0;
+        std::thread([this, decode_path, pcm, waveform_smooth, my_gen, my_wf_epoch, est_frames]() {
+            StreamingWaveformBuilder builder(4096, est_frames, waveform_smooth);
+            stream_decode_ffmpeg(decode_path, *pcm, [&](const float* samples, size_t count) {
+                if (my_gen != handoff_gen_.load() || my_wf_epoch != waveform_epoch_.load()) return;
+                if (builder.push_samples(samples, count)) {
+                    publish_waveform_update(pcm, my_wf_epoch, builder.build_envelope(),
+                                            builder.decoded_fraction());
+                }
+            });
+            if (!pcm->decode_failed.load() && my_gen == handoff_gen_.load()) {
+                auto envelope =
+                    WaveformQuantizer::generate_high_res_envelope(pcm->data, 4096, waveform_smooth);
+                publish_waveform_update(pcm, my_wf_epoch, std::move(envelope), 1.0f);
+            }
+        }).detach();
+    });
+}
+
+void App::handle_missing_handoff_track(const std::string& title) {
+    const std::string label = title.empty() ? "track" : title;
+    const std::string msg = "MSK-PLY005: Couldn't find " + label +
+                            " to continue after cached intro; switching to the next track.";
+    ConsoleLog::instance().log_basic(msg);
+    status_line_ = msg;
+
+    cancel_clip_handoff();
+    player_.stop();
+    has_track_ = false;
+    current_pcm_.reset();
+    total_sec_ = 0;
+
+    if (!queue_.empty()) {
+        play_next_from_queue();
+    } else if (!local_view_.empty()) {
+        selected_ = std::clamp(selected_, 0, static_cast<int>(local_view_.size()) - 1);
+        size_t next_idx = (static_cast<size_t>(selected_) + 1) % local_view_.size();
+        selected_ = static_cast<int>(next_idx);
+        start_local_track(local_view_[next_idx]);
+    } else if (!startup_scan_done_.load(std::memory_order_acquire)) {
+        handoff_skip_when_ready_ = true;
+    }
+}
+
+void App::poll_clip_handoff() {
+    if (!clip_active_ && !handoff_in_progress_) return;
+
+    if (handoff_missing_ready_.load(std::memory_order_acquire)) {
+        std::string missing_title;
+        {
+            std::lock_guard<std::mutex> lk(handoff_mutex_);
+            handoff_missing_ready_.store(false, std::memory_order_relaxed);
+            missing_title = std::move(handoff_missing_title_);
+        }
+        handle_missing_handoff_track(missing_title);
+        return;
+    }
+
+    if (handoff_load_ready_.load(std::memory_order_acquire)) {
+        PendingLoad pl;
+        {
+            std::lock_guard<std::mutex> lk(handoff_mutex_);
+            if (handoff_load_ready_.load(std::memory_order_relaxed)) {
+                pl = std::move(pending_handoff_);
+                handoff_load_ready_.store(false, std::memory_order_relaxed);
+            }
+        }
+        if (pl.success && pl.pcm) {
+            handoff_pcm_ = std::move(pl.pcm);
+            handoff_metadata_ = std::move(pl.metadata);
+            handoff_path_ = std::move(pl.path);
+            handoff_total_sec_ = pl.total_sec;
+            handoff_is_local_ = pl.is_local;
+            handoff_video_id_ = std::move(pl.video_id);
+            handoff_title_ = std::move(pl.title);
+        }
+    }
+
+    if (!handoff_pcm_) return;
+
+    const int sr = handoff_pcm_->sample_rate > 0 ? handoff_pcm_->sample_rate : 44100;
+    const size_t avail = handoff_pcm_->available.load(std::memory_order_acquire);
+    const bool done = handoff_pcm_->decode_done.load(std::memory_order_acquire);
+    if (handoff_pcm_->decode_failed.load(std::memory_order_acquire) && avail == 0) {
+        std::string title = handoff_title_;
+        handle_missing_handoff_track(title);
+        return;
+    }
+
+    const double target_sec = std::max(0.0, clip_base_sec_ + player_.poll_elapsed());
+    const size_t need_frames = static_cast<size_t>(target_sec * sr);
+    const size_t cushion = static_cast<size_t>(sr / 4);
+    if (done || avail > need_frames + cushion) {
+        const bool was_paused = player_.is_paused();
+        current_pcm_ = std::move(handoff_pcm_);
+        metadata_ = std::move(handoff_metadata_);
+        current_path_ = std::move(handoff_path_);
+        total_sec_ = handoff_total_sec_;
+        current_is_local_ = handoff_is_local_;
+        current_video_id_ = std::move(handoff_video_id_);
+        clip_active_ = false;
+        clip_base_sec_ = 0.0;
+        handoff_in_progress_ = false;
+        handoff_pcm_.reset();
+        resume_start_sec_ = target_sec;
+        launch_device_play_async(was_paused);
+        ConsoleLog::instance().log_basic("quickstart: resumed full track seamlessly");
+    }
 }
 
 
+static constexpr const char* kActiveHotkeyActions[] = {
+    "HKeySetting",
+    "HKeySwitchBetweenCards",
+    "HKeyNavigateUp",
+    "HKeyNavigateDown",
+    "HKeySeekForward",
+    "HKeySeekBackward",
+    "HKeyTogglePlayPause",
+    "HKeyIncreaseVolume",
+    "HKeyDecreaseVolume",
+    "HKeyPlayNextSong",
+    "HKeyPlayPreviousSong",
+    "HKeyAddHoveringSongToQueue",
+    "HKeyRemoveHoveringSongFromQueue",
+    "HKeyCyclePlayMode",
+    "HKeyRefreshUi",
+    "HKeyConsole",
+    "HKeyToggleMute",
+    "HKeyCheatsheet",
+    "HKeyFilterForFolder",
+    "HKeyClearFilter",
+    "HKeyRetryLyrics",
+    "HKeyDownloadStream",
+    "HKeyPlay",
+    "HKeySearch",
+    "HKeyQuit",
+};
+
 int App::hotkey_string_to_key(const std::string& s) {
-    if (s == "ARROW_KEY_UP") return 'A';
-    if (s == "ARROW_KEY_DOWN") return 'B';
-    if (s == "ARROW_KEY_RIGHT") return 'C';
-    if (s == "ARROW_KEY_LEFT") return 'D';
-    if (s == "ENTER") return '\n';
-    if (s == "TAB") return 9;
+    if (s == "ARROW_KEY_UP") return KEY_UP;
+    if (s == "ARROW_KEY_DOWN") return KEY_DOWN;
+    if (s == "ARROW_KEY_RIGHT") return KEY_RIGHT;
+    if (s == "ARROW_KEY_LEFT") return KEY_LEFT;
+    if (s == "HOME") return KEY_HOME;
+    if (s == "END") return KEY_END;
+    if (s == "INSERT") return KEY_INSERT;
+    if (s == "DELETE") return KEY_DELETE;
+    if (s == "PAGE_UP") return KEY_PAGE_UP;
+    if (s == "PAGE_DOWN") return KEY_PAGE_DOWN;
+    if (s == "SHIFT_TAB") return KEY_SHIFT_TAB;
+    if (s == "ENTER") return KEY_ENTER;
+    if (s == "TAB") return KEY_TAB;
     if (s == "SPACE") return ' ';
-    if (s == "ESC") return 27;
-    if (s == "BACKSPACE") return 127;
-    if (s.size() == 1) return static_cast<int>(s[0]);
-    return 0;
+    if (s == "ESC") return KEY_ESC;
+    if (s == "BACKSPACE") return KEY_BACKSPACE;
+    if (s.size() == 1) return static_cast<unsigned char>(s[0]);
+    return KEY_NONE;
 }
 
 std::string App::resolve_hotkey_action(int key) const {
-    for (const auto& [action, key_str] : settings_.hotkeys) {
-        if (hotkey_string_to_key(key_str) == key) return action;
+    if (key == KEY_NONE) return "";
+    int norm_key = (key == '\r') ? KEY_ENTER : key;
+
+    // Pass 1: exact match across active Browse-mode actions in deterministic
+    // order so legacy/unused HKey* entries in config.txt (e.g.
+    // HKeyAddToPlaylist="A", HKeyToggleShuffle="m") cannot shadow active keys.
+    for (const char* action : kActiveHotkeyActions) {
+        auto it = settings_.hotkeys.find(action);
+        if (it == settings_.hotkeys.end()) continue;
+        if (hotkey_string_to_key(it->second) == norm_key) return action;
+    }
+
+    // Pass 2: case-insensitive fallback for ASCII letters 'E'..'Z' (excluding
+    // 'T' for SortAs). Arrow keys now live at >= 1000, and 'A'..'D' stay
+    // strictly separate from lowercase 'a'..'d' so Shift+D can reorder the
+    // queue down without clobbering 'd' (remove) or Left Arrow (seek back).
+    if (norm_key > 'D' && norm_key <= 'Z' && norm_key != 'T') {
+        int lower = std::tolower(static_cast<unsigned char>(norm_key));
+        for (const char* action : kActiveHotkeyActions) {
+            auto it = settings_.hotkeys.find(action);
+            if (it == settings_.hotkeys.end()) continue;
+            if (it->second.size() == 1 && static_cast<unsigned char>(it->second[0]) == lower) {
+                return action;
+            }
+        }
     }
     return "";
 }
@@ -451,9 +983,200 @@ std::vector<LocalTrack> App::filter_and_rank_local(const std::string& query) con
 
 const char* App::sort_mode_name(int mode) {
     switch (mode) {
-        case 1: return "title A-Z";
-        case 2: return "artist A-Z";
-        default: return "folder order";
+        case 0: return "a-z";
+        case 1: return "z-a";
+        default: return "discovery";
+    }
+}
+
+bool App::is_dir_v2_active() const {
+    return list_source_ == ListSource::Local && settings_.listing_style == 2 && last_local_query_.empty();
+}
+
+void App::rebuild_dir_entries() {
+    dir_entries_.clear();
+    if (all_local_tracks_.empty()) return;
+
+    const std::string cache_canon = canonical_dir_key(cache_.cache_dir());
+
+    if (dir_current_path_.empty()) {
+        // Virtual "root/": show unique configured library roots that contain tracks.
+        struct RootBucket {
+            std::string canon;
+            fs::path path;
+            std::string name;
+            int song_count = 0;
+            double total_dur = 0.0;
+        };
+        std::vector<RootBucket> roots;
+        for (const auto& raw_root : settings_.local_music_paths) {
+            fs::path rp(raw_root);
+            std::string rc = canonical_dir_key(rp);
+            bool dup = false;
+            for (const auto& existing : roots) {
+                if (existing.canon == rc) { dup = true; break; }
+            }
+            if (dup) continue;
+            std::string label = (rc == cache_canon) ? "cached" : rp.filename().string();
+            if (label.empty()) label = rp.string();
+            roots.push_back({rc, rp, label, 0, 0.0});
+        }
+        // Disambiguate duplicate basenames if two distinct roots share the same folder name.
+        for (size_t i = 0; i < roots.size(); ++i) {
+            for (size_t j = i + 1; j < roots.size(); ++j) {
+                if (lower(roots[i].name) == lower(roots[j].name)) {
+                    std::string pi = roots[i].path.parent_path().filename().string();
+                    std::string pj = roots[j].path.parent_path().filename().string();
+                    if (!pi.empty() && pi != pj) roots[i].name = pi + "/" + roots[i].name;
+                    if (!pj.empty() && pi != pj) roots[j].name = pj + "/" + roots[j].name;
+                }
+            }
+        }
+
+        std::lock_guard<std::mutex> lk(row_meta_mutex_);
+        for (const auto& t : all_local_tracks_) {
+            std::string tc = canonical_dir_key(t.path);
+            double dur = -1.0;
+            auto it = row_meta_cache_.find(t.path.string());
+            if (it != row_meta_cache_.end()) dur = it->second.duration_sec;
+
+            std::string rel;
+            for (auto& r : roots) {
+                if (path_has_dir_prefix(tc, r.canon, rel)) {
+                    ++r.song_count;
+                    if (dur > 0.0) r.total_dur += dur;
+                    break;
+                }
+            }
+        }
+
+        for (auto& r : roots) {
+            if (r.song_count <= 0) continue;
+            DirEntry e;
+            e.is_dir = true;
+            e.name = std::move(r.name);
+            e.path = std::move(r.path);
+            e.song_count = r.song_count;
+            e.total_duration_sec = r.total_dur;
+            dir_entries_.push_back(std::move(e));
+        }
+        if (settings_.sort_as == 0) {
+            std::sort(dir_entries_.begin(), dir_entries_.end(), [](const DirEntry& a, const DirEntry& b) {
+                return lower(a.name) < lower(b.name);
+            });
+        } else if (settings_.sort_as == 1) {
+            std::sort(dir_entries_.begin(), dir_entries_.end(), [](const DirEntry& a, const DirEntry& b) {
+                return lower(a.name) > lower(b.name);
+            });
+        }
+        return;
+    }
+
+    // Inside a specific folder: aggregate direct child subfolders + direct files.
+    const std::string cur_canon = canonical_dir_key(dir_current_path_);
+    std::unordered_map<std::string, size_t> subdir_idx;
+    std::vector<DirEntry> dirs;
+    std::vector<DirEntry> files;
+
+    {
+        std::lock_guard<std::mutex> lk(row_meta_mutex_);
+        for (const auto& t : all_local_tracks_) {
+            std::string tc = canonical_dir_key(t.path);
+            std::string rel;
+            if (!path_has_dir_prefix(tc, cur_canon, rel)) continue;
+
+            double dur = -1.0;
+            std::string artist = t.folder_artist;
+            auto it = row_meta_cache_.find(t.path.string());
+            if (it != row_meta_cache_.end()) {
+                dur = it->second.duration_sec;
+                if (!it->second.artist.empty()) artist = it->second.artist;
+            }
+
+            size_t slash = rel.find('/');
+            if (slash != std::string::npos) {
+                std::string child = rel.substr(0, slash);
+                auto sit = subdir_idx.find(child);
+                if (sit == subdir_idx.end()) {
+                    DirEntry d;
+                    d.is_dir = true;
+                    d.name = child;
+                    d.path = fs::path(dir_current_path_) / child;
+                    d.song_count = 1;
+                    d.total_duration_sec = (dur > 0.0) ? dur : 0.0;
+                    subdir_idx[child] = dirs.size();
+                    dirs.push_back(std::move(d));
+                } else {
+                    auto& d = dirs[sit->second];
+                    ++d.song_count;
+                    if (dur > 0.0) d.total_duration_sec += dur;
+                }
+            } else {
+                DirEntry f;
+                f.is_dir = false;
+                f.name = t.title;
+                f.path = t.path;
+                f.folder_artist = artist;
+                f.duration_sec = dur;
+                files.push_back(std::move(f));
+            }
+        }
+    }
+
+    if (settings_.sort_as == 0) {
+        std::sort(dirs.begin(), dirs.end(), [](const DirEntry& a, const DirEntry& b) {
+            return lower(a.name) < lower(b.name);
+        });
+        std::sort(files.begin(), files.end(), [](const DirEntry& a, const DirEntry& b) {
+            return lower(a.name) < lower(b.name);
+        });
+    } else if (settings_.sort_as == 1) {
+        std::sort(dirs.begin(), dirs.end(), [](const DirEntry& a, const DirEntry& b) {
+            return lower(a.name) > lower(b.name);
+        });
+        std::sort(files.begin(), files.end(), [](const DirEntry& a, const DirEntry& b) {
+            return lower(a.name) > lower(b.name);
+        });
+    }
+    // sort_as == 2 ("abc" / discovery): keep discovery order (folders first, then files).
+
+    dir_entries_.reserve(dirs.size() + files.size());
+    for (auto& d : dirs) dir_entries_.push_back(std::move(d));
+    for (auto& f : files) dir_entries_.push_back(std::move(f));
+}
+
+void App::open_selected_dir_entry() {
+    if (dir_entries_.empty() || selected_ < 0 || selected_ >= static_cast<int>(dir_entries_.size())) return;
+    const auto& entry = dir_entries_[selected_];
+    if (entry.is_dir) {
+        dir_history_.push_back({dir_current_path_, selected_, scroll_});
+        dir_current_path_ = entry.path.string();
+        selected_ = 0;
+        scroll_ = 0;
+        rebuild_dir_entries();
+    } else {
+        start_local_track({entry.name, entry.path, entry.folder_artist});
+    }
+}
+
+void App::go_back_dir() {
+    if (!dir_history_.empty()) {
+        DirHistoryFrame prev = std::move(dir_history_.back());
+        dir_history_.pop_back();
+        dir_current_path_ = std::move(prev.path);
+        rebuild_dir_entries();
+        if (!dir_entries_.empty()) {
+            selected_ = std::clamp(prev.selected, 0, static_cast<int>(dir_entries_.size()) - 1);
+            scroll_ = std::clamp(prev.scroll, 0, selected_);
+        } else {
+            selected_ = 0;
+            scroll_ = 0;
+        }
+    } else if (!dir_current_path_.empty()) {
+        dir_current_path_.clear();
+        selected_ = 0;
+        scroll_ = 0;
+        rebuild_dir_entries();
     }
 }
 
@@ -464,21 +1187,16 @@ const char* App::sort_mode_name(int mode) {
 // would show mostly-unprobed rows in an arbitrary order until the
 // background resolver catches up.
 void App::apply_local_sort(std::vector<LocalTrack>& tracks) const {
-    if (local_sort_mode_ == 1) {
+    if (settings_.sort_as == 0) {
         std::stable_sort(tracks.begin(), tracks.end(), [](const LocalTrack& a, const LocalTrack& b) {
             return lower(a.title) < lower(b.title);
         });
-    } else if (local_sort_mode_ == 2) {
-        std::stable_sort(tracks.begin(), tracks.end(), [this](const LocalTrack& a, const LocalTrack& b) {
-            auto artist_of = [this](const LocalTrack& t) {
-                std::lock_guard<std::mutex> lk(row_meta_mutex_);
-                auto it = row_meta_cache_.find(t.path.string());
-                return (it != row_meta_cache_.end() && !it->second.artist.empty()) ? it->second.artist : t.folder_artist;
-            };
-            return lower(artist_of(a)) < lower(artist_of(b));
+    } else if (settings_.sort_as == 1) {
+        std::stable_sort(tracks.begin(), tracks.end(), [](const LocalTrack& a, const LocalTrack& b) {
+            return lower(a.title) > lower(b.title);
         });
     }
-    // mode 0: leave as scanned (folder order) -- no-op
+    // sort_as == 2 ("abc" / discovery): leave as scanned -- no-op
 }
 
 void App::refresh_local_view() {
@@ -644,9 +1362,24 @@ void App::launch_load_async(fs::path local_path, std::string title, std::string 
             }
         }
         
-        double duration = probe_duration_seconds(path);
+        // Reuse duration from probe_metadata() instead of spawning a second ffprobe.
+        double duration = pl.metadata.duration_sec;
+        if (duration <= 0.0) {
+            uint32_t native_dur = probe_duration_native(path);
+            duration = native_dur > 0 ? static_cast<double>(native_dur) : probe_duration_seconds(path);
+        }
         t_probe = elapsed_s(t2);
         pl.total_sec = duration > 0 ? static_cast<size_t>(duration) : 0;
+        if (is_local && (duration > 0.0 || (!pl.metadata.artist.empty() && pl.metadata.artist != "-"))) {
+            std::lock_guard<std::mutex> lk(row_meta_mutex_);
+            std::string key = path.string();
+            if (row_meta_cache_.size() < 4096 || row_meta_cache_.count(key)) {
+                auto& rm = row_meta_cache_[key];
+                if (duration > 0.0) rm.duration_sec = duration;
+                if (!pl.metadata.artist.empty() && pl.metadata.artist != "-") rm.artist = pl.metadata.artist;
+                quickstart_dirty_.store(true, std::memory_order_relaxed);
+            }
+        }
 
         pl.pcm = std::make_shared<StreamingPcm>();
         pl.pcm->reserve_for_seconds(duration > 0 ? duration : 300.0, 44100);
@@ -672,24 +1405,28 @@ void App::launch_load_async(fs::path local_path, std::string title, std::string 
         std::shared_ptr<StreamingPcm> pcm = pl.pcm;
         fs::path decode_path = path;
         std::string wtitle = pl.title, wartist = pl.artist;
-        bool waveform_smooth = settings_.waveform_smooth; // captured by value — see below, avoids a cross-thread read of settings_
-        std::thread([this, decode_path, pcm, waveform_smooth]() {
-            stream_decode_ffmpeg(decode_path, *pcm);
+        bool waveform_smooth = settings_.waveform_smooth; // captured by value — avoids a cross-thread read of settings_
+        int my_wf_epoch = ++waveform_epoch_;
+        size_t est_frames = (pl.total_sec > 0)
+                                ? pl.total_sec * static_cast<size_t>(std::max(1, pcm->sample_rate))
+                                : 0;
+        std::thread([this, decode_path, pcm, waveform_smooth, my_wf_epoch, est_frames]() {
+            // Stream partial waveform bins to the UI as chunks decode so the
+            // progressive wave ramp begins immediately instead of waiting for
+            // full decode completion.
+            StreamingWaveformBuilder builder(4096, est_frames, waveform_smooth);
+            stream_decode_ffmpeg(decode_path, *pcm, [&](const float* samples, size_t count) {
+                if (my_wf_epoch != waveform_epoch_.load()) return;
+                if (builder.push_samples(samples, count)) {
+                    publish_waveform_update(pcm, my_wf_epoch, builder.build_envelope(),
+                                            builder.decoded_fraction());
+                }
+            });
 
-            // Deferred mini-waveform pass — only starts once decode is
-            // fully done, never gates playback.
-            if (!pcm->decode_failed.load()) {
-                // PERF: decode is done — pcm->data is no longer being
-                // written to, so we pass it directly as a const-ref
-                // instead of making a full snapshot copy.  A 5-minute
-                // track at 44100 Hz is ~50 MB; that copy was the single
-                // biggest reason the waveform appeared so late after
-                // playback started, because it doubled the working-set
-                // size and stalled the RMS pass behind a large memcpy.
-                auto envelope = WaveformQuantizer::generate_high_res_envelope(pcm->data, 4096, waveform_smooth);
-                std::lock_guard<std::mutex> lk(waveform_mutex_);
-                pending_waveform_envelope_ = std::move(envelope);
-                waveform_pending_ready_ = true;
+            if (!pcm->decode_failed.load() && my_wf_epoch == waveform_epoch_.load()) {
+                auto envelope =
+                    WaveformQuantizer::generate_high_res_envelope(pcm->data, 4096, waveform_smooth);
+                publish_waveform_update(pcm, my_wf_epoch, std::move(envelope), 1.0f);
             }
         }).detach();
     });
@@ -740,6 +1477,7 @@ void App::poll_pending_load() {
     // first step, so no separate explicit stop() call is needed here —
     // and doing it inside play() (below, off the main thread) is what
     // lets this whole switch never touch the main thread.
+    cancel_clip_handoff();
     current_pcm_ = pl.pcm;
     total_sec_ = pl.total_sec;
     metadata_ = pl.metadata;
@@ -748,10 +1486,15 @@ void App::poll_pending_load() {
     current_video_id_ = pl.video_id;
     has_track_ = true;
     player_.clear_finished(); // see clear_finished()'s comment — closes the race that caused the double-skip bug
-    waveform_envelope_.clear();
-    waveform_ready_ = false;
-    waveform_pending_ready_ = false;
-    ++waveform_epoch_; // BUG FIX #5: invalidate any in-flight waveform from the previous track
+    reset_waveform_state();
+    {
+        // Keep any partial waveform already published for `pl.pcm` so the
+        // very next poll_pending_waveform() picks it up immediately.
+        std::lock_guard<std::mutex> lk(waveform_mutex_);
+        if (pending_waveform_pcm_ != pl.pcm) {
+            waveform_pending_ready_ = false;
+        }
+    }
     last_lyrics_status_.clear();
     fft_.reset(); // don't let the previous track's spectrum tail linger into this one's first frame
 
@@ -767,7 +1510,7 @@ void App::poll_pending_load() {
     status_line_.clear();
 }
 
-void App::launch_device_play_async() {
+void App::launch_device_play_async(bool start_paused) {
     // Never join here — that would risk blocking whichever thread calls
     // this (poll_pending_load / advance_track, both on the main thread)
     // on however long the OLD device op takes to finish. Detach it: the
@@ -785,7 +1528,7 @@ void App::launch_device_play_async() {
     if (device_thread_.joinable()) device_thread_.detach();
     int my_gen = ++device_gen_;
     auto pcm = current_pcm_;
-    int vol = player_.volume() > 0 ? player_.volume() : 70;
+    int vol = muted_ ? 0 : (player_.volume() > 0 ? player_.volume() : pre_mute_volume_);
     // One-shot resume position from a restored snapshot -- consumed
     // here exactly once, then zeroed so every subsequent track change
     // (skip, search-and-play, queue advance, ...) starts at 0 like
@@ -795,24 +1538,74 @@ void App::launch_device_play_async() {
     // invariant obvious rather than implicit.
     double start_sec = resume_start_sec_;
     resume_start_sec_ = 0.0;
-    device_thread_ = std::thread([this, pcm, vol, my_gen, start_sec]() {
+    device_thread_ = std::thread([this, pcm, vol, my_gen, start_sec, start_paused]() {
         std::lock_guard<std::mutex> lk(device_mutex_);
         if (my_gen != device_gen_.load()) return; // superseded — a newer play request won
-        player_.play(pcm, start_sec, vol, &fft_);
+        player_.play(pcm, start_sec, vol, &fft_, start_paused);
     });
+}
+
+void App::publish_waveform_update(const std::shared_ptr<StreamingPcm>& pcm, int epoch,
+                                  std::vector<float> envelope, float decoded_fraction) {
+    if (envelope.empty()) return;
+    std::lock_guard<std::mutex> lk(waveform_mutex_);
+    if (epoch != waveform_epoch_.load()) return;
+    pending_waveform_envelope_ = std::move(envelope);
+    pending_waveform_fraction_ = std::clamp(decoded_fraction, 0.0f, 1.0f);
+    pending_waveform_epoch_ = epoch;
+    pending_waveform_pcm_ = pcm;
+    waveform_pending_ready_ = true;
+}
+
+void App::reset_waveform_state() {
+    waveform_envelope_.clear();
+    waveform_display_levels_.clear();
+    waveform_reveal_front_ = 0.0f;
+    waveform_decoded_fraction_ = 0.0f;
+    waveform_ready_ = false;
 }
 
 void App::poll_pending_waveform() {
     if (!waveform_pending_ready_.load()) return;
     std::vector<float> envelope;
+    float frac = 0.0f;
     {
         std::lock_guard<std::mutex> lk(waveform_mutex_);
+        if (pending_waveform_epoch_ != waveform_epoch_.load() ||
+            pending_waveform_pcm_ != current_pcm_) {
+            if (pending_waveform_epoch_ < waveform_epoch_.load()) {
+                waveform_pending_ready_ = false;
+            }
+            return;
+        }
         envelope = std::move(pending_waveform_envelope_);
+        frac = pending_waveform_fraction_;
+        pending_waveform_pcm_.reset();
+        waveform_pending_ready_ = false;
     }
-    waveform_pending_ready_ = false;
     waveform_envelope_ = std::move(envelope);
+    waveform_decoded_fraction_ = std::max(waveform_decoded_fraction_, frac);
     waveform_ready_ = true;
-    waveform_reveal_start_ = std::chrono::steady_clock::now(); // starts the 700ms left-to-right reveal
+}
+
+int App::progress_wave_width(int total_width) const {
+    const int button_content_w = 9;
+    const int button_total_w = button_content_w + 4; // "│ X │"
+    int side_panel_w = settings_.element_dummy_buttons ? (button_total_w * 3) : 38;
+    int main_total_w = std::max(24, total_width - side_panel_w);
+    return main_total_w - 4;
+}
+
+void App::advance_waveform_animation(int wave_w) {
+    if (!waveform_ready_ || waveform_envelope_.empty() || wave_w <= 0) return;
+    auto targets = WaveformQuantizer::resample_for_ui(waveform_envelope_, wave_w);
+    int unlocked = (waveform_decoded_fraction_ >= 0.999f)
+                       ? wave_w
+                       : static_cast<int>(
+                             std::ceil(waveform_decoded_fraction_ * static_cast<float>(wave_w)));
+    float front_step = (wave_w > 80) ? std::min(2.0f, static_cast<float>(wave_w) / 80.0f) : 1.0f;
+    WaveformQuantizer::step_progressive_levels(waveform_display_levels_, targets,
+                                               waveform_reveal_front_, unlocked, front_step);
 }
 
 void App::launch_search_async(const std::string& query) {
@@ -846,6 +1639,10 @@ void App::poll_pending_search() {
 }
 
 void App::play_selected() {
+    if (is_dir_v2_active()) {
+        open_selected_dir_entry();
+        return;
+    }
     size_t list_len = (list_source_ == ListSource::Local) ? local_view_.size() : online_view_.size();
     if (list_len == 0 || selected_ < 0 || selected_ >= static_cast<int>(list_len)) return;
     if (list_source_ == ListSource::Local) start_local_track(local_view_[selected_]);
@@ -1007,6 +1804,33 @@ char App::play_mode_letter() const {
 }
 
 void App::queue_add_selected() {
+    if (is_dir_v2_active()) {
+        if (dir_entries_.empty() || selected_ < 0 || selected_ >= static_cast<int>(dir_entries_.size())) return;
+        const auto& entry = dir_entries_[selected_];
+        if (!entry.is_dir) {
+            queue_.push_back({true, entry.name, entry.folder_artist, entry.path, ""});
+            clamp_queue_selected();
+            log_event("added to queue");
+            return;
+        }
+        std::string prefix = canonical_dir_key(entry.path);
+        std::vector<LocalTrack> matches;
+        for (const auto& t : all_local_tracks_) {
+            std::string rel;
+            if (path_has_dir_prefix(canonical_dir_key(t.path), prefix, rel)) {
+                matches.push_back(t);
+            }
+        }
+        std::sort(matches.begin(), matches.end(), [](const LocalTrack& a, const LocalTrack& b) {
+            return lower(a.title) < lower(b.title);
+        });
+        for (const auto& t : matches) {
+            queue_.push_back({true, t.title, t.folder_artist, t.path, ""});
+        }
+        clamp_queue_selected();
+        log_event("queued " + std::to_string(matches.size()) + " songs from " + entry.name);
+        return;
+    }
     size_t list_len = (list_source_ == ListSource::Local) ? local_view_.size() : online_view_.size();
     if (list_len == 0 || selected_ < 0 || selected_ >= static_cast<int>(list_len)) return;
     if (list_source_ == ListSource::Local) {
@@ -1065,7 +1889,7 @@ SnapshotData App::build_snapshot() const {
         snap.now_playing.video_id = current_is_local_ ? std::string() : current_video_id_;
         snap.now_playing.title = metadata_.name;
         snap.now_playing.artist = metadata_.artist;
-        snap.position_sec = player_.poll_elapsed();
+        snap.position_sec = current_elapsed_sec();
     }
 
     for (const auto& item : queue_) {
@@ -1089,7 +1913,7 @@ SnapshotData App::build_snapshot() const {
     return snap;
 }
 
-void App::restore_snapshot(const SnapshotData& snap) {
+void App::restore_snapshot(const SnapshotData& snap, bool load_track) {
     settings_.play_mode = std::clamp(snap.play_mode, 0, 4);
     // Apply the saved volume first, then re-apply mute on top of it --
     // mirrors what pressing 'x' does at runtime (force 0, remember the
@@ -1107,7 +1931,7 @@ void App::restore_snapshot(const SnapshotData& snap) {
     }
     clamp_queue_selected();
 
-    if (snap.has_now_playing) {
+    if (load_track && snap.has_now_playing) {
         resume_start_sec_ = std::max(0.0, snap.position_sec);
         if (snap.now_playing.is_local) {
             fs::path p(snap.now_playing.path);
@@ -1298,7 +2122,7 @@ int App::settings_max_row() const {
     switch (settings_tab_) {
         case 0: return 13; // COLOR_SCHEMA: 14 rows
         case 1: return 6;  // ONOFF_SCHEMA: 7 rows
-        case 2: return 7;  // ANIM_SCHEMA: 8 rows
+        case 2: return 9;  // ANIM_SCHEMA: 10 rows
         case 3: {
             int letters = 0;
             for (char c = 'A'; c <= 'Z'; ++c) if (settings_.font_map.count(c)) ++letters;
@@ -1351,6 +2175,8 @@ std::string App::settings_get_value(int row, int col) const {
                 static const char* names[] = {"full", "word by word", "letter by letter", "active line only", "active word only", "line by line"};
                 return names[std::clamp(settings_.lyrics_animation, 0, 5)];
             }
+            case 8: return settings_.listing_style == 2 ? "new" : "legacy";
+            case 9: return settings_.sort_as == 0 ? "a-z" : settings_.sort_as == 1 ? "z-a" : "discovery";
         }
     }
     if (settings_tab_ == 3 && row >= 0 && row < kRefRowCount) {
@@ -1375,6 +2201,8 @@ std::vector<std::string> App::settings_options_for(int tab, int row) const {
             case 5: return {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"};
             case 6: return {"left", "center", "right"};
             case 7: return {"full", "word by word", "line by line", "letter by letter", "active line only", "active word only"};
+            case 8: return {"legacy", "new"};
+            case 9: return {"a-z", "z-a", "discovery"};
         }
     }
     return {};
@@ -1421,6 +2249,33 @@ void App::settings_commit_edit() {
                 else if (v == "active word only") settings_.lyrics_animation = 4;
                 else if (v == "line by line") settings_.lyrics_animation = 5;
                 else settings_.lyrics_animation = 0;
+                break;
+            case 8:
+                if (v == "2" || v == "new") settings_.listing_style = 2;
+                else if (v == "1" || v == "legacy") settings_.listing_style = 1;
+                else break;
+                dir_current_path_.clear();
+                dir_history_.clear();
+                if (settings_.listing_style == 2) {
+                    rebuild_dir_entries();
+                    selected_ = 0;
+                    scroll_ = 0;
+                } else {
+                    refresh_local_view();
+                }
+                break;
+            case 9:
+                if (v == "az" || v == "a-z") settings_.sort_as = 0;
+                else if (v == "za" || v == "z-a") settings_.sort_as = 1;
+                else if (v == "abc" || v == "discovery") settings_.sort_as = 2;
+                else break;
+                if (settings_.listing_style == 2) {
+                    rebuild_dir_entries();
+                    selected_ = 0;
+                    scroll_ = 0;
+                } else {
+                    refresh_local_view();
+                }
                 break;
         }
     } else if (settings_tab_ == 3 && settings_row_ >= 0 && settings_row_ < kRefRowCount) {
@@ -1492,8 +2347,8 @@ void App::handle_settings_key(int key) {
     }
     if (settings_tab_ == 4) {
         // About App: no fields to edit, but Up/Down still scroll the text.
-        if (key == 'A') { if (settings_row_ > 0) --settings_row_; return; }
-        if (key == 'B') { if (settings_row_ < settings_max_row()) ++settings_row_; return; }
+        if (key == KEY_UP) { if (settings_row_ > 0) --settings_row_; return; }
+        if (key == KEY_DOWN) { if (settings_row_ < settings_max_row()) ++settings_row_; return; }
         return;
     }
 
@@ -1503,14 +2358,14 @@ void App::handle_settings_key(int key) {
         mode_ = Mode::ColorEdit;
         return;
     }
-    if (key == 'A') { if (settings_row_ > 0) --settings_row_; return; }
-    if (key == 'B') { if (settings_row_ < settings_max_row()) ++settings_row_; return; }
-    if (key == 'C') { // right
+    if (key == KEY_UP) { if (settings_row_ > 0) --settings_row_; return; }
+    if (key == KEY_DOWN) { if (settings_row_ < settings_max_row()) ++settings_row_; return; }
+    if (key == KEY_RIGHT) {
         if (settings_tab_ == 0) { if (color_field_ptr(settings_row_, 1)) settings_col_ = 1; }
         else settings_cycle(1);
         return;
     }
-    if (key == 'D') { // left
+    if (key == KEY_LEFT) {
         if (settings_tab_ == 0) settings_col_ = 0;
         else settings_cycle(-1);
         return;
@@ -1519,6 +2374,7 @@ void App::handle_settings_key(int key) {
 
 void App::start_local_track(const LocalTrack& track) {
     if (load_in_progress_.load()) { status_line_ = "still loading the previous track ..."; return; }
+    cancel_clip_handoff();
     fs::path parent = track.path.parent_path().filename();
     launch_load_async(track.path, track.title, track.folder_artist == "-" ? "" : track.folder_artist,
                        parent.string() + "/", /*is_local=*/true, /*video_id=*/"");
@@ -1526,6 +2382,7 @@ void App::start_local_track(const LocalTrack& track) {
 
 void App::start_online_track(const OnlineResult& result) {
     if (load_in_progress_.load()) { status_line_ = "still loading the previous track ..."; return; }
+    cancel_clip_handoff();
     // Pass "" for artist so the lyrics search queries just the YouTube video title
     // (which usually contains "Artist - Song Name" perfectly), instead of appending the channel name.
     launch_load_async({}, result.title, "", "youtube", /*is_local=*/false, result.video_id);
@@ -1537,6 +2394,7 @@ void App::start_online_track(const OnlineResult& result) {
 
 void App::handle_key(int key) {
     if (key == 0) return;
+    startup_user_interacted_ = true;
 
     if (mode_ == Mode::ColorEdit || mode_ == Mode::Settings) {
         handle_settings_key(key);
@@ -1546,12 +2404,17 @@ void App::handle_key(int key) {
     if (mode_ == Mode::Console) {
         // ESC, or the console hotkey again, closes it. Anything else is
         // ignored -- this is a read-only log view.
-        if (key == 27 || key == 't' || key == 'T') mode_ = Mode::Browse;
+        int console_key = hotkey_string_to_key(settings_.hotkey("HKeyConsole"));
+        bool is_console_key = (console_key != 0) &&
+                              (key == console_key ||
+                               (console_key >= 'a' && console_key <= 'z' &&
+                                key == std::toupper(static_cast<unsigned char>(console_key))));
+        if (key == 27 || is_console_key) mode_ = Mode::Browse;
         return;
     }
 
     if (mode_ == Mode::Cheatsheet) {
-        if (key == 27 || key == '?') mode_ = Mode::Browse;
+        if (key == 27 || resolve_hotkey_action(key) == "HKeyCheatsheet") mode_ = Mode::Browse;
         return;
     }
 
@@ -1569,12 +2432,12 @@ void App::handle_key(int key) {
         if (bulk_add_results_ready_) {
             // --- Phase 2: navigate/star the fetched checklist. ---
             int total = static_cast<int>(pending_bulk_add_.items.size());
-            if (key == 'A' && total > 0) { // up
+            if (key == KEY_UP && total > 0) {
                 bulk_add_cursor_ = std::max(0, bulk_add_cursor_ - 1);
                 if (bulk_add_cursor_ < bulk_add_scroll_) bulk_add_scroll_ = bulk_add_cursor_;
                 return;
             }
-            if (key == 'B' && total > 0) { // down
+            if (key == KEY_DOWN && total > 0) {
                 bulk_add_cursor_ = std::min(total - 1, bulk_add_cursor_ + 1);
                 if (bulk_add_cursor_ >= bulk_add_scroll_ + kBulkAddVisibleRows) bulk_add_scroll_ = bulk_add_cursor_ - kBulkAddVisibleRows + 1;
                 return;
@@ -1610,12 +2473,12 @@ void App::handle_key(int key) {
         auto cur_pos = std::find(fields.begin(), fields.end(), rl_focus_);
         int idx = (cur_pos != fields.end()) ? static_cast<int>(cur_pos - fields.begin()) : 0;
 
-        if (key == 9 || key == 'B') { // Tab / down -- next field
+        if (key == KEY_TAB || key == KEY_DOWN) { // Tab / down -- next field
             idx = (idx + 1) % static_cast<int>(fields.size());
             rl_focus_ = fields[idx];
             return;
         }
-        if (key == 'A') { // up -- previous field
+        if (key == KEY_UP) { // up -- previous field
             idx = (idx - 1 + static_cast<int>(fields.size())) % static_cast<int>(fields.size());
             rl_focus_ = fields[idx];
             return;
@@ -1677,223 +2540,254 @@ void App::handle_key(int key) {
     }
 
     // Mode::Browse
-    size_t list_len = (list_source_ == ListSource::Local) ? local_view_.size() : online_view_.size();
+    size_t list_len = is_dir_v2_active()
+                          ? dir_entries_.size()
+                          : ((list_source_ == ListSource::Local) ? local_view_.size() : online_view_.size());
 
+    const std::string action = resolve_hotkey_action(key);
+    if (action == "HKeySetting") {
+        mode_ = Mode::Settings;
+        settings_tab_ = 0;
+        settings_row_ = 0;
+        settings_col_ = 0;
+        return;
+    }
+    if (action == "HKeySwitchBetweenCards") { // toggle Up/Down + reorder focus between list and queue
+        queue_focus_ = !queue_focus_;
+        return;
+    }
+    if (action == "HKeyNavigateUp") {
+        if (queue_focus_) {
+            if (queue_selected_ > 0) --queue_selected_;
+            clamp_queue_selected();
+        } else {
+            if (selected_ > 0) --selected_;
+            if (selected_ < scroll_) scroll_ = selected_;
+        }
+        return;
+    }
+    if (action == "HKeyNavigateDown") {
+        if (queue_focus_) {
+            if (!queue_.empty() && queue_selected_ < static_cast<int>(queue_.size()) - 1) ++queue_selected_;
+            clamp_queue_selected();
+        } else {
+            if (list_len > 0 && selected_ < static_cast<int>(list_len) - 1) ++selected_;
+            // BUGFIX: selection could move past the visible window without
+            // the window ever following it, leaving the highlighted row
+            // invisible below row 8 instead of the list scrolling up.
+            if (selected_ >= scroll_ + list_visible_rows_) scroll_ = selected_ - list_visible_rows_ + 1;
+        }
+        return;
+    }
+    if (action == "HKeySeekForward") {
+        if (has_track_) player_.seek_relative(5.0);
+        return;
+    }
+    if (action == "HKeySeekBackward") {
+        // Left Arrow is now isolated from Shift+D at the terminal layer, so
+        // seeking works even while the Queue panel is focused.
+        if (has_track_) player_.seek_relative(-5.0);
+        return;
+    }
+    if (action == "HKeyTogglePlayPause") {
+        if (has_track_) { if (player_.is_paused()) player_.resume(); else player_.pause(); }
+        return;
+    }
+    if (action == "HKeyIncreaseVolume") {
+        if (has_track_) player_.set_volume(std::min(100, player_.volume() + 5));
+        return;
+    }
+    if (action == "HKeyDecreaseVolume") {
+        if (has_track_) player_.set_volume(std::max(0, player_.volume() - 5));
+        return;
+    }
+    if (action == "HKeyPlayNextSong") {
+        // The queue (if any) takes priority, same as auto-advance-on-finish
+        // does, and respects Shuffle/Repeat Queue via play_next_from_queue()
+        // (a manual skip still always actually skips, though -- Repeat/Stop
+        // only govern *automatic* advance, not an explicit next press).
+        if (!queue_.empty()) play_next_from_queue();
+        else play_relative(1);
+        return;
+    }
+    if (action == "HKeyPlayPreviousSong") {
+        // Relative to what's actually playing (see current_track_list_index()),
+        // not the hover cursor. No queue equivalent: a FIFO queue has no
+        // well-defined "previous" once an item's been consumed.
+        play_relative(-1);
+        return;
+    }
+    if (action == "HKeyAddHoveringSongToQueue") {
+        // Add hovering song to queue (List focus) -- or, when the Queue panel
+        // itself is focused, open the bulk-add panel instead (paste a YouTube
+        // playlist link, queue everything in it).
+        if (queue_focus_) {
+            mode_ = Mode::BulkAdd;
+            bulk_add_buffer_.clear();
+            bulk_add_results_ready_ = false;
+            pending_bulk_add_ = BulkAddResult{};
+            bulk_add_selected_.clear();
+            bulk_add_cursor_ = 0;
+            bulk_add_scroll_ = 0;
+            status_line_.clear();
+        } else {
+            queue_add_selected();
+            if (!is_dir_v2_active()) log_event("added to queue");
+        }
+        return;
+    }
+    if (action == "HKeyRemoveHoveringSongFromQueue") {
+        queue_remove_hovering();
+        log_event("removed from queue");
+        return;
+    }
+    if (action == "HKeyCyclePlayMode") {
+        settings_.play_mode = (settings_.play_mode + 1) % 5;
+        {
+            // Indexed 0=list,1=repeat,2=shuffle,3=stop,4=repeat queue,
+            // matching play_mode's own numbering (not cycle order).
+            static const char* mode_names[] = {"list", "repeat", "shuffle", "stop", "repeat queue"};
+            log_event(std::string("play mode: ") + mode_names[settings_.play_mode]);
+        }
+        return;
+    }
+    if (action == "HKeyRefreshUi") {
+        force_redraw_ = true;
+        log_event("ui refreshed");
+        return;
+    }
+    if (action == "HKeyConsole") {
+        mode_ = Mode::Console;
+        return;
+    }
+    if (action == "HKeyToggleMute") {
+        if (!muted_) {
+            pre_mute_volume_ = player_.volume();
+            player_.set_volume(0);
+            muted_ = true;
+            log_event("muted");
+        } else {
+            player_.set_volume(pre_mute_volume_);
+            muted_ = false;
+            log_event("unmuted");
+        }
+        return;
+    }
+    if (action == "HKeyCheatsheet") {
+        mode_ = Mode::Cheatsheet;
+        return;
+    }
+    if (action == "HKeyFilterForFolder") {
+        if (list_source_ == ListSource::Local && !local_view_.empty() &&
+            selected_ >= 0 && selected_ < static_cast<int>(local_view_.size())) {
+            folder_filter_ = local_view_[selected_].path.parent_path().string();
+            refresh_local_view();
+            log_event("filtered: " + fs::path(folder_filter_).filename().string());
+        }
+        return;
+    }
+    if (action == "HKeyClearFilter") {
+        if (!folder_filter_.empty()) {
+            folder_filter_.clear();
+            refresh_local_view();
+            log_event("filter cleared");
+        }
+        return;
+    }
+    if (action == "HKeyRetryLyrics") {
+        if (has_track_) {
+            rl_open_from_current_track();
+            mode_ = Mode::RetryLyrics;
+        }
+        return;
+    }
+    if (action == "HKeyDownloadStream") {
+        if (has_track_) {
+            if (current_path_.string().find(".cache") != std::string::npos || metadata_.location == "youtube") {
+                std::string dest_dir;
+                if (!settings_.local_music_paths.empty()) {
+                    dest_dir = settings_.local_music_paths[0];
+                } else {
+                    const char* home = std::getenv("HOME");
+                    dest_dir = home ? std::string(home) + "/Music" : "./Music";
+                }
+                std::error_code ec;
+                fs::create_directories(dest_dir, ec);
+
+                std::string safe_name = metadata_.name;
+                for (char& c : safe_name) if (c == '/' || c == '\\') c = '_';
+                std::string safe_artist = (metadata_.artist == "-" ? "" : metadata_.artist);
+                for (char& c : safe_artist) if (c == '/' || c == '\\') c = '_';
+
+                std::string filename = safe_artist.empty() ? safe_name : safe_name + " - " + safe_artist;
+                filename += current_path_.extension().string();
+
+                fs::path dest_path = fs::path(dest_dir) / filename;
+                if (fs::exists(dest_path, ec)) {
+                    status_line_ = "already saved: " + dest_path.filename().string();
+                } else {
+                    fs::copy_file(current_path_, dest_path, fs::copy_options::overwrite_existing, ec);
+                    if (!ec) {
+                        fs::remove(current_path_, ec);
+                        current_path_ = dest_path; // update so sidecar lyrics go to the new folder
+                        metadata_.location = dest_dir;
+                        status_line_ = "saved to " + dest_path.string();
+                        refresh_local_view();
+                    } else {
+                        status_line_ = "failed to save: " + ec.message();
+                    }
+                }
+            } else {
+                status_line_ = "not a cached stream";
+            }
+        }
+        return;
+    }
+    if (action == "HKeyPlay") {
+        play_selected();
+        return;
+    }
+    if (action == "HKeySearch") {
+        mode_ = Mode::Search;
+        search_buffer_.clear();
+        pre_search_list_source_ = list_source_;
+        pre_search_local_query_ = last_local_query_;
+        return;
+    }
+    if (action == "HKeyQuit") {
+        quit_ = true;
+        return;
+    }
+
+    // Built-in Browse-mode keys without an HKey* entry (can still be
+    // overridden above if explicitly bound to an active HKey* action).
     switch (key) {
-        case 's': case 'S':
-            mode_ = Mode::Settings;
-            settings_tab_ = 0;
-            settings_row_ = 0;
-            settings_col_ = 0;
-            break;
-        case 9: // Tab: toggle Up/Down + reorder focus between the list and the queue
-            queue_focus_ = !queue_focus_;
-            break;
-        case 'A': // up
-            if (queue_focus_) {
-                if (queue_selected_ > 0) --queue_selected_;
-                clamp_queue_selected();
-            } else {
-                if (selected_ > 0) --selected_;
-                if (selected_ < scroll_) scroll_ = selected_;
-            }
-            break;
-        case 'B': // down
-            if (queue_focus_) {
-                if (!queue_.empty() && queue_selected_ < static_cast<int>(queue_.size()) - 1) ++queue_selected_;
-                clamp_queue_selected();
-            } else {
-                if (list_len > 0 && selected_ < static_cast<int>(list_len) - 1) ++selected_;
-                // BUGFIX: selection could move past the visible window without
-                // the window ever following it, leaving the highlighted row
-                // invisible below row 8 instead of the list scrolling up.
-                if (selected_ >= scroll_ + list_visible_rows_) scroll_ = selected_ - list_visible_rows_ + 1;
-            }
-            break;
-        case 'C': // right = seek forward
-            if (has_track_) player_.seek_relative(5.0);
-            break;
-        case 'D': // left = seek back ... OR, while queue-focused, move the hovering queue item down.
-            // Left-arrow and Shift+D are indistinguishable at the terminal-
-            // input layer (see TerminalIO::poll_key) — reusing this case
-            // for reordering while queue-focused means seeking is
-            // unavailable during that time, but that's an acceptable
-            // trade since you're not usually seeking while reordering a
-            // queue anyway.
-            if (queue_focus_) queue_move_hovering(1);
-            else if (has_track_) player_.seek_relative(-5.0);
-            break;
         case 'u': case 'U': // move the hovering queue item up (only meaningful once you've Tab'd into the queue)
             queue_move_hovering(-1);
             break;
-        case 'p': case 'P': // play/pause
-            if (has_track_) { if (player_.is_paused()) player_.resume(); else player_.pause(); }
-            break;
-        case '1': // volume up
-            if (has_track_) player_.set_volume(std::min(100, player_.volume() + 5));
-            break;
-        case '2': // volume down
-            if (has_track_) player_.set_volume(std::max(0, player_.volume() - 5));
-            break;
-        case 'n': case 'N': // next -- the queue (if any) takes priority,
-                             // same as auto-advance-on-finish does, and
-                             // respects Shuffle/Repeat Queue via
-                             // play_next_from_queue() (a manual skip
-                             // still always actually skips, though --
-                             // Repeat/Stop only govern *automatic*
-                             // advance, not an explicit "n" press).
-            if (!queue_.empty()) play_next_from_queue();
-            else play_relative(1);
-            break;
-        case 'b': // prev -- relative to what's actually playing (see
-                  // current_track_list_index()), not the hover cursor.
-                  // No queue equivalent: a FIFO queue has no well-defined
-                  // "previous" once an item's been consumed.
-            play_relative(-1);
-            break;
-        case 'a': // add hovering song to queue (List focus) -- or, when
-                  // the Queue panel itself is focused, "a" has nothing
-                  // hovering-in-the-list to add, so it opens the bulk-add
-                  // panel instead (paste a YouTube playlist link, queue
-                  // everything in it).
-            if (queue_focus_) {
-                mode_ = Mode::BulkAdd;
-                bulk_add_buffer_.clear();
-                bulk_add_results_ready_ = false;
-                pending_bulk_add_ = BulkAddResult{};
-                bulk_add_selected_.clear();
-                bulk_add_cursor_ = 0;
-                bulk_add_scroll_ = 0;
-                status_line_.clear();
-            } else {
-                queue_add_selected();
-                log_event("added to queue");
-            }
-            break;
-        case 'd': // remove hovering queue item
-            queue_remove_hovering();
-            log_event("removed from queue");
-            break;
-        case 'm': case 'M': // cycle play mode: list -> repeat -> shuffle
-                             // -> repeat queue -> stop -> list -- one key
-                             // for all five instead of a separate toggle
-                             // per mode.
-            settings_.play_mode = (settings_.play_mode + 1) % 5;
-            {
-                // Indexed 0=list,1=repeat,2=shuffle,3=stop,4=repeat queue,
-                // matching play_mode's own numbering (not cycle order).
-                static const char* mode_names[] = {"list", "repeat", "shuffle", "stop", "repeat queue"};
-                log_event(std::string("play mode: ") + mode_names[settings_.play_mode]);
-            }
-            break;
-        case 'k': case 'K': // refresh ui -- force a full redraw, for when a
-                             // resize or terminal-session switch raced the
-                             // render loop and left a torn/stale frame on
-                             // screen. hard_clear is normally only set on a
-                             // detected width or mode change; this forces
-                             // it once unconditionally on the very next
-                             // frame.
-            force_redraw_ = true;
-            log_event("ui refreshed");
-            break;
-        case 't': // console -- overlay showing recent status/log events
-            mode_ = Mode::Console;
-            break;
-        case 'x': case 'X': // mute -- force volume to 0 without touching pause state
-            if (!muted_) {
-                pre_mute_volume_ = player_.volume();
-                player_.set_volume(0);
-                muted_ = true;
-                log_event("muted");
-            } else {
-                player_.set_volume(pre_mute_volume_);
-                muted_ = false;
-                log_event("unmuted");
-            }
-            break;
-        case '?': // cheatsheet overlay
-            mode_ = Mode::Cheatsheet;
-            break;
-        case 'f': case 'F': // filter local list to the hovering track's folder
-            if (list_source_ == ListSource::Local && !local_view_.empty() &&
-                selected_ >= 0 && selected_ < static_cast<int>(local_view_.size())) {
-                folder_filter_ = local_view_[selected_].path.parent_path().string();
-                refresh_local_view();
-                log_event("filtered: " + fs::path(folder_filter_).filename().string());
-            }
-            break;
-        case 'c': // clear folder filter
-            if (!folder_filter_.empty()) {
-                folder_filter_.clear();
-                refresh_local_view();
-                log_event("filter cleared");
-            }
-            break;
-        case 'l': case 'L': // retry lyrics -- opens the manual title/artist override form
-            if (has_track_) {
-                rl_open_from_current_track();
-                mode_ = Mode::RetryLyrics;
-            }
+        case 'D': // Shift+D moves the hovering queue item down (isolated from Left Arrow)
+            if (queue_focus_) queue_move_hovering(1);
             break;
         case 'w': case 'W': // toggle waveform style (raw/smooth) directly, without going into Settings
             settings_.waveform_smooth = !settings_.waveform_smooth;
             recompute_waveform_for_current_track();
             log_event(settings_.waveform_smooth ? "waveform: smooth" : "waveform: raw");
             break;
-        case 'y': case 'Y': // save cached stream to local music path
-            if (has_track_) {
-                if (current_path_.string().find(".cache") != std::string::npos || metadata_.location == "youtube") {
-                    std::string dest_dir;
-                    if (!settings_.local_music_paths.empty()) {
-                        dest_dir = settings_.local_music_paths[0];
-                    } else {
-                        const char* home = std::getenv("HOME");
-                        dest_dir = home ? std::string(home) + "/Music" : "./Music";
-                    }
-                    std::error_code ec;
-                    fs::create_directories(dest_dir, ec);
-                    
-                    std::string safe_name = metadata_.name;
-                    for (char& c : safe_name) if (c == '/' || c == '\\') c = '_';
-                    std::string safe_artist = (metadata_.artist == "-" ? "" : metadata_.artist);
-                    for (char& c : safe_artist) if (c == '/' || c == '\\') c = '_';
-                    
-                    std::string filename = safe_artist.empty() ? safe_name : safe_name + " - " + safe_artist;
-                    filename += current_path_.extension().string();
-                    
-                    fs::path dest_path = fs::path(dest_dir) / filename;
-                    if (fs::exists(dest_path, ec)) {
-                        status_line_ = "already saved: " + dest_path.filename().string();
-                    } else {
-                        fs::copy_file(current_path_, dest_path, fs::copy_options::overwrite_existing, ec);
-                        if (!ec) {
-                            fs::remove(current_path_, ec);
-                            current_path_ = dest_path; // update so sidecar lyrics go to the new folder
-                            metadata_.location = dest_dir;
-                            status_line_ = "saved to " + dest_path.string();
-                            refresh_local_view();
-                        } else {
-                            status_line_ = "failed to save: " + ec.message();
-                        }
-                    }
-                } else {
-                    status_line_ = "not a cached stream";
-                }
+        case 'r': case 'R': // return to previous directory in dir v2 mode
+            if (is_dir_v2_active() && !queue_focus_) {
+                go_back_dir();
             }
             break;
-        case 'T': // cycle local-list sort mode (folder order -> title A-Z -> artist A-Z)
-            local_sort_mode_ = (local_sort_mode_ + 1) % 3;
-            refresh_local_view();
-            log_event(std::string("sort: ") + sort_mode_name(local_sort_mode_));
-            break;
-        case '\r': case '\n':
-            play_selected();
-            break;
-        case '/':
-            mode_ = Mode::Search;
-            search_buffer_.clear();
-            pre_search_list_source_ = list_source_;
-            pre_search_local_query_ = last_local_query_;
+        case 'T': // cycle SortAs (a-z -> z-a -> discovery)
+            settings_.sort_as = (settings_.sort_as + 1) % 3;
+            if (is_dir_v2_active()) {
+                rebuild_dir_entries();
+                selected_ = 0;
+                scroll_ = 0;
+            } else {
+                refresh_local_view();
+            }
+            log_event(std::string("sort: ") + sort_mode_name(settings_.sort_as));
             break;
         case 27: // ESC -- back to the home view: full local library, no
                  // filter, from the top. Same destination regardless of
@@ -1902,11 +2796,16 @@ void App::handle_key(int key) {
             list_source_ = ListSource::Local;
             last_local_query_.clear();
             folder_filter_.clear();
-            refresh_local_view();
+            if (settings_.listing_style == 2) {
+                dir_current_path_.clear();
+                dir_history_.clear();
+                rebuild_dir_entries();
+                selected_ = 0;
+                scroll_ = 0;
+            } else {
+                refresh_local_view();
+            }
             status_line_.clear();
-            break;
-        case 'q': case 'Q':
-            quit_ = true;
             break;
         default:
             break;
@@ -1979,10 +2878,7 @@ void App::recompute_waveform_for_current_track() {
         if (n == 0) return;
         std::vector<float> snapshot(pcm->data.begin(), pcm->data.begin() + static_cast<long>(n));
         auto envelope = WaveformQuantizer::generate_high_res_envelope(snapshot, 4096, smooth);
-        std::lock_guard<std::mutex> lk(waveform_mutex_);
-        if (my_epoch != waveform_epoch_.load()) return; // superseded — discard
-        pending_waveform_envelope_ = std::move(envelope);
-        waveform_pending_ready_ = true;
+        publish_waveform_update(pcm, my_epoch, std::move(envelope), 1.0f);
     }).detach();
 }
 
@@ -1990,7 +2886,16 @@ void App::launch_row_meta_resolver() {
     if (row_meta_resolver_started_.exchange(true)) return; // only ever runs once per app session
     std::vector<fs::path> paths;
     paths.reserve(all_local_tracks_.size());
-    for (auto& t : all_local_tracks_) paths.push_back(t.path);
+    {
+        std::lock_guard<std::mutex> lk(row_meta_mutex_);
+        for (const auto& t : all_local_tracks_) {
+            std::string key = t.path.string();
+            auto it = row_meta_cache_.find(key);
+            if (it != row_meta_cache_.end() && it->second.duration_sec > 0.0) continue;
+            paths.push_back(t.path);
+        }
+    }
+    if (paths.empty()) return;
 
     // Detached, not tracked-and-joined: a whole-library ffprobe sweep
     // could take a while on a big collection, and joining it at shutdown
@@ -2002,12 +2907,17 @@ void App::launch_row_meta_resolver() {
             std::string key = p.string();
             {
                 std::lock_guard<std::mutex> lk(row_meta_mutex_);
-                if (row_meta_cache_.count(key)) continue; // native parse (or an earlier pass) already got it
+                auto it = row_meta_cache_.find(key);
+                if (it != row_meta_cache_.end() && it->second.duration_sec > 0.0) continue;
             }
             RowMeta rm = probe_row_meta(p); // ffprobe fallback — slow, but background-thread-only now
             std::lock_guard<std::mutex> lk(row_meta_mutex_);
-            if (row_meta_cache_.size() < 4096) // BUG FIX #1: same cap as ensure_visible_row_meta
+            if (row_meta_cache_.size() < 4096 || row_meta_cache_.count(key)) {
                 row_meta_cache_[key] = rm;
+                if (rm.duration_sec > 0.0 || !rm.artist.empty()) {
+                    quickstart_dirty_.store(true, std::memory_order_relaxed);
+                }
+            }
         }
     }).detach();
 }
@@ -2046,7 +2956,7 @@ std::vector<std::string> App::build_metadata_panel(int total_width) const {
         }
     }
 
-    double elapsed = has_track_ ? player_.poll_elapsed() : 0.0;
+    double elapsed = current_elapsed_sec();
     fft_.set_fluidity(settings_.visualizer_fluidity);
     fft_.set_degradation_speed(settings_.visualizer_degradation_speed);
     fft_.set_viscosity(settings_.visualizer_viscosity);
@@ -2080,14 +2990,13 @@ std::vector<std::string> App::build_metadata_panel(int total_width) const {
         if (!metadata_.extra_label.empty()) kv(9, metadata_.extra_label, metadata_.extra_value);
 
         // Real spectrum visualizer (KISS FFT), not a copy of the progress
-        // bar's RMS envelope. Two rows: bottom row is the base level
-        // (0-4), top row is whatever's left over above that (0-4) so
-        // taller peaks build upward — attached to the panel's bottom row
-        // per instruction, with the second row directly above it.
-        if (settings_.element_visualizer) {
+        // bar's RMS envelope. Three rows (levels 0..12, 4 sub-cells each)
+        // anchored to the bottom of the metadata panel so bars have room
+        // to move and breathe across all three layers.
+        if (settings_.element_visualizer && panel_h >= FftVisualizer::kLayers) {
             int viz_w = std::min(meta_w, 48);
             bars = fft_.compute_bars(viz_w, viz_dt_);
-            std::string viz_top, viz_bottom;
+            std::string viz_top, viz_mid, viz_bottom;
             int nbars = static_cast<int>(bars.size());
             for (int i = 0; i < nbars; ++i) {
                 int level = bars[i];
@@ -2099,18 +3008,23 @@ std::vector<std::string> App::build_metadata_panel(int total_width) const {
                     bar_ansi = gradient_ansi(settings_.visualizer_color, settings_.visualizer_color_end, t);
                 }
                 viz_bottom += bar_ansi;
-                viz_bottom += fft_glyph(std::min(level, 4));
+                viz_bottom += fft_glyph(std::clamp(level, 0, 4));
+                viz_mid += bar_ansi;
+                viz_mid += fft_glyph(std::clamp(level - 4, 0, 4));
                 viz_top += bar_ansi;
-                viz_top += fft_glyph(std::max(0, level - 4));
+                viz_top += fft_glyph(std::clamp(level - 8, 0, 4));
             }
             viz_top += "\x1b[0m";
+            viz_mid += "\x1b[0m";
             viz_bottom += "\x1b[0m";
             if (viz_w < meta_w) {
                 std::string tail(meta_w - viz_w, ' ');
                 viz_top += tail;
+                viz_mid += tail;
                 viz_bottom += tail;
             }
-            meta_rows[panel_h - 2] = viz_top;
+            meta_rows[panel_h - 3] = viz_top;
+            meta_rows[panel_h - 2] = viz_mid;
             meta_rows[panel_h - 1] = viz_bottom;
             viz_rows_colored = true;
         } else {
@@ -2135,12 +3049,14 @@ std::vector<std::string> App::build_metadata_panel(int total_width) const {
     // always vertically centered, blank-padded at the edges.
     std::vector<std::string> lyric_rows(panel_h, std::string(lyrics_w, ' '));
     bool lyrics_avail = false;
+    bool has_multi_agent = false;
     std::vector<LyricLine> lines_copy;
     std::string lyrics_status;
     {
         std::lock_guard<std::mutex> lock(lyrics_mutex_);
         if (lyrics_ready_) {
             lines_copy = lyrics_result_.lines;
+            has_multi_agent = lyrics_result_.has_multi_agent;
             lyrics_status = lyrics_result_.message;
             lyrics_avail = !lines_copy.empty();
         } else if (has_track_) {
@@ -2184,65 +3100,7 @@ std::vector<std::string> App::build_metadata_panel(int total_width) const {
             lyric_rows[0] = pad_right(std::string(pad, ' ') + lyrics_status, lyrics_w);
         }
     } else {
-        int active = 0;
-        for (size_t i = 0; i < lines_copy.size(); ++i) {
-            if (lines_copy[i].start_time <= elapsed) active = static_cast<int>(i);
-            else break;
-        }
-
-        if (settings_.lyrics_animation == 4) {
-            // Only active word: show nothing but whichever single word is
-            // currently being sung, centered alone in the panel. Falls
-            // back to the whole line if this song has no word-level sync
-            // data at all (nothing finer to show).
-            const LyricLine& al = lines_copy[active];
-            std::string word = al.full_text;
-            if (!al.words.empty()) {
-                word = al.words.front().second;
-                for (const auto& wt : al.words) if (wt.first <= elapsed) word = wt.second; // last one <= elapsed
-            }
-            word = apply_font_map(word, settings_.font_map);
-            int pad = std::max(0, (lyrics_w - display_width(word)) / 2);
-            std::string line = std::string(pad, ' ') + word;
-            std::string colored = ansi_for(settings_.active_word_color) + pad_right(truncate_str(line, lyrics_w), lyrics_w) + "\x1b[0m";
-            lyric_rows[panel_h / 2] = colored;
-        } else if (settings_.lyrics_animation == 3) {
-            // Only active line: same per-word rendering as the default
-            // view, just without the scrolling context lines around it.
-            auto wrapped = render_lyric_line_wrapped(lines_copy[active], elapsed, lyrics_w, true, settings_);
-            int start_row = std::max(0, (panel_h - static_cast<int>(wrapped.size())) / 2);
-            for (size_t i = 0; i < wrapped.size() && start_row + static_cast<int>(i) < panel_h; ++i) {
-                lyric_rows[start_row + i] = wrapped[i];
-            }
-        } else {
-            // Full (default) and Word-by-word/Letter-by-letter (which only
-            // change render_lyric_line_wrapped's *content*, not this
-            // scrolling layout) all share the same multi-line context view.
-            //
-            // Only wrap lines actually near the visible window — wrapping
-            // the whole song every frame would be wasted work.
-            int context = 6;
-            int lo = std::max(0, active - context);
-            int hi = std::min(static_cast<int>(lines_copy.size()) - 1, active + context);
-
-            std::vector<std::string> flat_rows;
-            int active_row_start = 0, active_row_count = 1;
-            for (int li = lo; li <= hi; ++li) {
-                auto wrapped = render_lyric_line_wrapped(lines_copy[li], elapsed, lyrics_w, li == active, settings_);
-                if (li == active) {
-                    active_row_start = static_cast<int>(flat_rows.size());
-                    active_row_count = static_cast<int>(wrapped.size());
-                }
-                for (auto& r : wrapped) flat_rows.push_back(std::move(r));
-            }
-
-            int active_mid = active_row_start + active_row_count / 2;
-            int start = active_mid - panel_h / 2;
-            for (int row = 0; row < panel_h; ++row) {
-                int idx = start + row;
-                if (idx >= 0 && idx < static_cast<int>(flat_rows.size())) lyric_rows[row] = flat_rows[idx];
-            }
-        }
+        lyric_rows = render_lyrics_panel(lines_copy, has_multi_agent, elapsed, lyrics_w, panel_h, settings_);
     }
 
     // --- assemble bordered block ---
@@ -2283,37 +3141,21 @@ std::vector<std::string> App::build_progress_panel(int total_width) const {
     const int button_total_w = button_content_w + 4; // "│ X │"
     int side_panel_w = settings_.element_dummy_buttons ? (button_total_w * 3) : 38;
     int main_total_w = std::max(24, total_width - side_panel_w);
-    int wave_w = main_total_w - 4;
+    int wave_w = progress_wave_width(total_width);
 
-    double elapsed = has_track_ ? player_.poll_elapsed() : 0.0;
+    double elapsed = current_elapsed_sec();
     int active_cols = (total_sec_ > 0) ? static_cast<int>((elapsed / static_cast<double>(total_sec_)) * wave_w) : 0;
     active_cols = std::clamp(active_cols, 0, wave_w);
-
-    int reveal_cols = wave_w;
-    if (waveform_ready_) {
-        double reveal_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - waveform_reveal_start_).count();
-        if (reveal_sec < 0.7) {
-            reveal_cols = static_cast<int>((reveal_sec / 0.7) * wave_w);
-        }
-    } else {
-        reveal_cols = 0;
-    }
 
     std::string color_played = ansi_for(settings_.progress_played_color);
     std::string color_unplayed = ansi_for(settings_.progress_remaining_color);
     std::string color_reset = "\x1b[0m";
 
     std::string top_wave, mid_wave, bot_wave;
-    std::vector<int> waveform_levels;
-    if (!waveform_envelope_.empty()) {
-        waveform_levels = WaveformQuantizer::resample_for_ui(waveform_envelope_, wave_w);
-    } else {
-        waveform_levels.assign(wave_w, 0);
-    }
-
     for (int i = 0; i < wave_w; ++i) {
-        bool revealed = i < reveal_cols;
-        int level = (revealed && i < static_cast<int>(waveform_levels.size())) ? waveform_levels[i] : 0;
+        int level = (waveform_ready_ && i < static_cast<int>(waveform_display_levels_.size()))
+                        ? std::clamp(waveform_display_levels_[i], 0, 5)
+                        : 0;
         BrailleColumn col = WaveformQuantizer::get_column(level);
         if (i == 0) {
             std::string c = (i < active_cols) ? color_played : color_unplayed;
@@ -2471,44 +3313,112 @@ std::vector<std::string> App::build_search_bar(int total_width) const {
 
 std::vector<std::string> App::build_list_panel(int total_width, int height) const {
     bool online = (list_source_ == ListSource::Online);
+    bool dir_v2 = is_dir_v2_active();
     std::string label = online ? "ONLINE RESULTS"
-                                : "LOCAL AUDIO FILES (sort: " + std::string(sort_mode_name(local_sort_mode_)) + ")";
-    size_t total = online ? online_view_.size() : local_view_.size();
+                                : (dir_v2 ? "LOCAL AUDIO FILES (dir v2: " + std::string(sort_mode_name(settings_.sort_as)) + ")"
+                                          : "LOCAL AUDIO FILES (sort: " + std::string(sort_mode_name(settings_.sort_as)) + ")");
+    if (!online && !startup_scan_done_.load(std::memory_order_relaxed)) {
+        static const char* kSpinner[] = {"\u280b", "\u2819", "\u2839", "\u2838", "\u283c",
+                                         "\u2834", "\u2826", "\u2827", "\u2807", "\u280f"};
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - startup_spinner_start_)
+                          .count();
+        int idx = static_cast<int>(secs * 10.0) % 10;
+        label = std::string("LOCAL AUDIO FILES [") + kSpinner[idx] + " syncing";
+        if (startup_removed_count_ > 0 || startup_added_count_ > 0) {
+            label += " -" + std::to_string(startup_removed_count_) + "/+" +
+                     std::to_string(startup_added_count_);
+        }
+        label += "]";
+    }
+    size_t total = online ? online_view_.size() : (dir_v2 ? dir_entries_.size() : local_view_.size());
     int inner = total_width - 4;
+    int rule_w = std::max(0, total_width - 2);
     std::string border_ansi = ansi_for(settings_.border_color, false);
     std::string border_ansi_bottom = ansi_for(settings_.border_color_bottom, false);
+    std::string bar = border_ansi + settings_.box_vertical + "\x1b[0m";
+    std::string sep = settings_.list_separator;
+    int sep_w = display_width(sep);
 
     std::vector<std::string> out;
     out.push_back(box_top(label, total_width, border_ansi));
 
-    int now_playing_idx = current_track_list_index(); // computed once -- O(list_len), not per-row
+    std::string top_header;
+    if (dir_v2) {
+        if (dir_current_path_.empty()) {
+            top_header = "root/";
+        } else {
+            std::string fn = fs::path(dir_current_path_).filename().string();
+            top_header = (fn.empty() ? dir_current_path_ : fn) + "/";
+        }
+    }
+    out.push_back(bar + border_ansi + build_dashed_rule(rule_w, top_header) + "\x1b[0m" + bar);
 
-    const int idx_w = 3;
+    int now_playing_idx = online ? current_track_list_index() : -1;
+    if (!online && !dir_v2) now_playing_idx = current_track_list_index();
+
+    const int idx_w = std::max(3, static_cast<int>(std::to_string(std::max<size_t>(1, total)).size()));
     for (int row = 0; row < height; ++row) {
         int idx = scroll_ + row;
         std::string content;
+        bool is_playing_row = false;
         if (idx < static_cast<int>(total)) {
             if (online) {
                 const auto& r = online_view_[idx];
-                const int uploader_w = 18;
-                int title_w = std::max(5, inner - idx_w - 2 - 2 - uploader_w);
+                const int uploader_w = (inner >= 50) ? 18 : std::max(8, inner / 3);
+                int div_cost = 2 * (sep_w + 1);
+                int title_w = std::max(5, inner - idx_w - div_cost - uploader_w);
                 std::string t_idx = apply_font_map(std::to_string(idx + 1), settings_.font_map);
                 std::string t_title = apply_font_map(r.title, settings_.font_map);
                 std::string t_uploader = apply_font_map(r.uploader, settings_.font_map);
-                content = pad_right(t_idx, idx_w) + settings_.list_separator + " "
-                        + pad_right(truncate_str(t_title, title_w), title_w) + settings_.list_separator + " "
-                        + pad_right(truncate_str(t_uploader, uploader_w), uploader_w);
+                content = pad_right(t_idx, idx_w) + sep + " "
+                        + pad_right(truncate_dots(t_title, title_w), title_w) + sep + " "
+                        + pad_right(truncate_dots(t_uploader, uploader_w), uploader_w);
+                is_playing_row = (idx == now_playing_idx);
+            } else if (dir_v2) {
+                const auto& e = dir_entries_[idx];
+                const std::string branch = (idx + 1 == static_cast<int>(total)) ? "   \u2514\u2500\u2500 " : "   \u251c\u2500\u2500 ";
+                const int branch_w = display_width(branch);
+                const int pos_w = std::max(2, static_cast<int>(std::to_string(std::max<size_t>(1, total)).size()));
+                const bool compact = (inner < 48);
+                const int col2_w = compact ? 9 : 11;
+                const int col3_w = compact ? 6 : 8;
+                const std::string div = compact ? (sep + " ") : (" " + sep + " ");
+                const int div_w = display_width(div);
+                int name_w = std::max(5, inner - branch_w - col2_w - col3_w - pos_w - 3 * div_w);
+
+                std::string t_name = apply_font_map(e.name, settings_.font_map);
+                std::string col2, col3;
+                if (e.is_dir) {
+                    col2 = std::to_string(e.song_count) + (e.song_count == 1 ? " song" : " songs");
+                    if (e.total_duration_sec > 0.0) {
+                        col3 = std::to_string(static_cast<long long>(std::llround(e.total_duration_sec / 60.0))) + " min";
+                    } else {
+                        col3 = "- min";
+                    }
+                } else {
+                    col2 = e.folder_artist.empty() ? "-" : e.folder_artist;
+                    col3 = fmt_mmss(e.duration_sec);
+                    is_playing_row = has_track_ && current_is_local_ && e.path == current_path_;
+                }
+                std::string t_col2 = apply_font_map(col2, settings_.font_map);
+                std::string t_col3 = apply_font_map(col3, settings_.font_map);
+                std::string t_pos = apply_font_map(format_two_digit_idx(idx + 1), settings_.font_map);
+                content = branch
+                        + pad_right(truncate_dots(t_name, name_w), name_w) + div
+                        + pad_right(truncate_dots(t_col2, col2_w), col2_w) + div
+                        + pad_right(truncate_dots(t_col3, col3_w), col3_w) + div
+                        + pad_right(t_pos, pos_w);
             } else {
+                // dir v1 (default refined flat view)
                 const auto& t = local_view_[idx];
-                const int artist_w = 16;
                 const int dur_w = 5;
-                int title_w = std::max(5, inner - idx_w - 2 - 2 - artist_w - 2 - dur_w);
+                const bool spacious = (inner >= 48);
+                const std::string div = spacious ? (" " + sep + " ") : (sep + " ");
+                const int div_w = display_width(div);
+                const int artist_w = spacious ? 12 : (inner >= 36 ? 9 : 6);
+                int title_w = std::max(5, inner - idx_w - artist_w - dur_w - 3 * div_w);
                 double dur = -1;
-                // BUGFIX: this was always the parent-folder name, even
-                // though the metadata panel already reads the real ffprobe
-                // artist tag for the loaded track — now the list uses that
-                // same real tag (probed lazily for visible rows), falling
-                // back to the folder guess only until it's been probed.
                 std::string artist = t.folder_artist;
                 {
                     std::lock_guard<std::mutex> lk(row_meta_mutex_);
@@ -2522,20 +3432,15 @@ std::vector<std::string> App::build_list_panel(int total_width, int height) cons
                 std::string t_title = apply_font_map(t.title, settings_.font_map);
                 std::string t_artist = apply_font_map(artist, settings_.font_map);
                 std::string t_dur = apply_font_map(fmt_mmss(dur), settings_.font_map);
-                content = pad_right(t_idx, idx_w) + settings_.list_separator + " "
-                        + pad_right(truncate_str(t_title, title_w), title_w) + settings_.list_separator + " "
-                        + pad_right(truncate_str(t_artist, artist_w), artist_w) + settings_.list_separator + " "
+                content = pad_right(t_idx, idx_w) + div
+                        + pad_right(truncate_dots(t_title, title_w), title_w) + div
+                        + pad_right(truncate_dots(t_artist, artist_w), artist_w) + div
                         + t_dur;
+                is_playing_row = (idx == now_playing_idx);
             }
         }
         bool sel = (idx == selected_) && idx < static_cast<int>(total);
-        // Was local-only ("!online && ..."), so a playing *online* track
-        // never highlighted in its own results list at all -- fixed to
-        // use the same source-aware identity match current_track_list_
-        // index() already does (path for local, video_id for online).
-        bool is_playing_row = (idx == now_playing_idx) && idx < static_cast<int>(total);
-        std::string bar = border_ansi + settings_.box_vertical + "\x1b[0m";
-        std::string padded = pad_right(truncate_str(content, inner), inner);
+        std::string padded = pad_right(truncate_dots(content, inner), inner);
         if (sel) {
             std::string cursor_ansi = ansi_for(settings_.list_cursor_color) + bg_ansi_for(settings_.list_cursor_bg_color);
             out.push_back(bar + " " + cursor_ansi + padded + "\x1b[0m " + bar);
@@ -2548,9 +3453,14 @@ std::vector<std::string> App::build_list_panel(int total_width, int height) cons
         }
     }
 
+    out.push_back(bar + border_ansi + build_dashed_rule(rule_w, "") + "\x1b[0m" + bar);
+
     std::string footer;
     int remaining = static_cast<int>(total) - (scroll_ + height);
     if (remaining > 0) footer = "( " + std::to_string(remaining) + " more )";
+    if (dir_v2 && (!dir_history_.empty() || !dir_current_path_.empty())) {
+        footer = footer.empty() ? "[r] back" : (footer + " [r] back");
+    }
     out.push_back(box_bottom(total_width, footer, border_ansi_bottom));
     return out;
 }
@@ -2562,7 +3472,9 @@ std::vector<std::string> App::build_queue_panel(int total_width, int height) con
     std::string bar = border_ansi + settings_.box_vertical + "\x1b[0m";
     std::vector<std::string> out;
     std::string title = queue_focus_ ? "QUEUE (focused)" : "QUEUE";
+    int rule_w = std::max(0, total_width - 2);
     out.push_back(box_top(title, total_width, border_ansi));
+    out.push_back(bar + border_ansi + build_dashed_rule(rule_w, "") + "\x1b[0m" + bar);
 
     if (queue_.empty()) {
         int mid_row = height / 2;
@@ -2602,6 +3514,7 @@ std::vector<std::string> App::build_queue_panel(int total_width, int height) con
         }
     }
 
+    out.push_back(bar + border_ansi + build_dashed_rule(rule_w, "") + "\x1b[0m" + bar);
     out.push_back(box_bottom(total_width, "", border_ansi_bottom));
     return out;
 }
@@ -2740,9 +3653,10 @@ void App::build_settings_screen(std::ostringstream& frame, int W, int player_h) 
     } else if (settings_tab_ == 1 || settings_tab_ == 2) {
         static const char* onoff_l[7] = {"Eliment Disk", "Dummy Buttons", "Queue Display", "WaveForm",
                                           "Lyrics Engine", "Lyric Ball", "Visualizer"};
-        static const char* anim_l[8] = {"Vis. Fluidity", "Waveform Style", "Disk Speed", "Playback Mode",
-                                         "Vis. Degradation", "Vis. Viscosity", "Lyrics Alignment", "Lyrics Animation"};
-        int count = (settings_tab_ == 1) ? 7 : 8;
+        static const char* anim_l[10] = {"Vis. Fluidity", "Waveform Style", "Disk Speed", "Playback Mode",
+                                          "Vis. Degradation", "Vis. Viscosity", "Lyrics Alignment", "Lyrics Animation",
+                                          "Listing Style", "Sort As"};
+        int count = (settings_tab_ == 1) ? 7 : 10;
         const char* const* labels = (settings_tab_ == 1) ? onoff_l : anim_l;
         for (int i = 0; i < count; ++i) {
             pos(y, 1, B(y) + "\u2502" + R); pos(y, W, B(y) + "\u2502" + R);
@@ -3395,6 +4309,7 @@ std::string App::render_frame(TerminalIO& term) {
     auto progress_lines = build_progress_panel(W);
     auto search_lines = build_search_bar(W);
     int fixed_h = static_cast<int>(metadata_lines.size() + progress_lines.size() + search_lines.size())
+                + 4  // list/queue top border, top dashed rule, bottom dashed rule, bottom border
                 + 1  // blank separator line
                 + 1; // status/loading line (reserved even when empty, so it doesn't jitter frame to frame)
     // -1 extra margin: leave the terminal's very last row untouched so a
@@ -3506,40 +4421,49 @@ int App::run() {
         ConsoleLog::instance().log_verbose("home: " + std::string(std::getenv("HOME") ? std::getenv("HOME") : "(unset)"));
     }
 
-    // Session snapshot restore -- only when the feature's on. A missing
-    // or corrupt snapshot.json is treated identically to "no snapshot at
-    // all" (load_snapshot() already guards that), so this always falls
-    // back to the normal cold-start behavior on any failure.
-    bool restored = false;
+    // Enter alternate screen and render the very first frame immediately so
+    // startup feels instant; cached 7s resume clip starts right away while the
+    // full track and library scan run in the background.
+    TerminalIO term;
+    startup_spinner_start_ = std::chrono::steady_clock::now();
+    last_frame_time_ = startup_spinner_start_;
+    last_autosave_at_ = startup_spinner_start_;
+    ConsoleLog::instance().log_verbose("terminal: " + std::to_string(term.rows()) + "x" + std::to_string(term.cols()) + " (rows x cols, raw ioctl)");
+
+    std::cout << render_frame(term) << std::flush;
+
+    // Load saved session snapshot and 7s quickstart resume clip (each consumed once).
+    SnapshotData snap;
+    bool has_snap = false;
+    QuickstartClip clip;
+    bool has_clip = false;
     if (settings_.autosave_enabled) {
-        SnapshotData snap;
-        if (load_snapshot(snap)) {
-            restore_snapshot(snap);
-            restored = true;
-            // Consumed exactly once -- see snapshot.h's delete_snapshot()
-            // comment for why this happens right after a successful
-            // restore rather than only at the next autosave/exit.
-            delete_snapshot();
-            log_event("restored previous session");
-        }
+        has_snap = load_snapshot(snap);
+        has_clip = load_quickstart_clip(clip) && !clip.samples.empty();
+        if (has_clip) delete_quickstart_clip();
     }
-    if (!restored && !local_view_.empty()) {
-        selected_ = 0;
-        start_local_track(local_view_[0]);
+    if (has_snap) {
+        restore_snapshot(snap, /*load_track=*/!has_clip);
+        if (!has_clip) session_restored_ = true;
+        delete_snapshot();
+        log_event("restored previous session");
+    }
+    if (has_clip) {
+        start_from_quickstart_clip(clip);
     }
 
-    TerminalIO term;
-    last_frame_time_ = std::chrono::steady_clock::now();
-    last_autosave_at_ = std::chrono::steady_clock::now();
-    ConsoleLog::instance().log_verbose("terminal: " + std::to_string(term.rows()) + "x" + std::to_string(term.cols()) + " (rows x cols, raw ioctl)");
+    launch_startup_scan_async();
 
     while (!quit_) {
         int key = term.poll_key();
         handle_key(key);
 
+        poll_startup_scan();
+        poll_clip_handoff();
         poll_pending_search();
         poll_pending_load();
         poll_pending_waveform();
+        advance_waveform_animation(progress_wave_width(std::clamp(term.cols(), 40, 200)));
         poll_pending_bulk_add();
         maybe_autosave();
 
@@ -3549,8 +4473,8 @@ int App::run() {
         viz_dt_ = dt;
 
         if (has_track_) {
-            player_.poll_elapsed();
-            if (player_.finished()) advance_track();
+            current_elapsed_sec();
+            if (!clip_active_ && player_.finished()) advance_track();
         }
         // Disk only spins while something is actually playing — frozen
         // when idle or paused, per instruction.
@@ -3570,6 +4494,10 @@ int App::run() {
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
     }
 
+    // Cache up to 7s of upcoming audio before stopping the player so the next
+    // session starts playing immediately from memory.
+    save_resume_clip();
+    ++handoff_gen_;
     player_.stop();
     term.restore();
     save_settings(settings_);
@@ -3579,6 +4507,13 @@ int App::run() {
     if (settings_.autosave_enabled) {
         save_snapshot(build_snapshot());
         ConsoleLog::instance().log_basic("saved session snapshot on exit");
+    }
+    startup_stop_.store(true, std::memory_order_relaxed);
+    if (startup_scan_thread_.joinable()) startup_scan_thread_.join();
+    if (handoff_thread_.joinable()) handoff_thread_.join();
+    if (startup_scan_done_.load(std::memory_order_acquire) &&
+        quickstart_dirty_.load(std::memory_order_relaxed)) {
+        persist_quickstart_cache();
     }
     if (load_thread_.joinable()) load_thread_.join();
     if (search_thread_.joinable()) search_thread_.join();

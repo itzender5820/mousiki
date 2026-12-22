@@ -100,7 +100,7 @@ if ! print_dep "cmake" "cmake"; then
 fi
 
 # libcurl development headers -- needed at build time now that lyrics
-# fetching (src/http_client.cpp) links against libcurl directly instead
+# fetching (src/backend/networking/http_client.cpp) links against libcurl directly instead
 # of shelling out to a Python script. The *runtime* library is normally
 # already present on any system that's ever used curl/wget/a browser;
 # it's specifically the -dev/-devel headers package that's often missing.
@@ -109,7 +109,7 @@ if ! print_dep "libcurl" "curl-config"; then
 fi
 
 # zlib development headers -- needed at build time for the KuGou lyrics
-# provider (src/lyrics_fetcher.cpp inflates the KRC blob it downloads).
+# provider (src/backend/lyrics/lyrics_fetcher.cpp inflates the KRC blob it downloads).
 # No zlib-config-style utility exists to check for like curl-config, but
 # pkg-config's zlib.pc is shipped by essentially every zlib dev package;
 # falling back to a direct header check covers the rare system without
@@ -408,7 +408,7 @@ fi
 echo ""
 echo "======== Building ( cmake ) ========"
 
-cmake -B build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
 echo ""
 echo "======== Building ( make ) ========="

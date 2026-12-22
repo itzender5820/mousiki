@@ -1,0 +1,168 @@
+# Mousiki Configuration File
+# Location: $HOME/.config/mousiki/config.toml
+# Colors use 256-color ANSI codes (0-255). Use -1 or "" for terminal default.
+
+[colors.frame]
+border_top = 250
+border_bottom = 250
+disk_top = 240
+disk_bottom = 255
+metadata_key = -1
+metadata_val = -1
+viz_left = 250
+viz_right = 250
+progress_bar_played = 250
+progress_bar_pending = 245
+
+[colors.list]
+inactive_fg = 255
+inactive_bg = -1
+playing_fg = 245
+playing_bg = -1
+cursor_fg = -1
+cursor_bg = 240
+
+[colors.queue]
+inactive_fg = 255
+inactive_bg = -1
+playing_fg = 245
+playing_bg = -1
+cursor_fg = -1
+cursor_bg = 240
+
+[colors.lyrics]
+inactive_fg = 245
+inactive_bg = -1
+active_line_fg = 251
+active_line_bg = -1
+active_word_fg = 255
+active_word_bg = 0
+
+[element.ui]
+disk = true
+dummy_buttons = true
+queue = true
+waveform = true
+lyrics = true
+lyrics_placeholder_ball = true
+visualizer = true
+
+[ui.borders]
+upper_left = "╭"
+upper_right = "╮"
+bottom_left = "╰"
+lower_right = "╯"
+vertical = "│"
+horizontal = "─"
+separator = ":  :"
+list_separator = "|"
+
+[animation]
+visualizer_fluidity = 10          # 1 to 10
+visualizer_degradation_speed = 10 # 1 to 10
+visualizer_viscosity = 1          # 1 to 10
+waveform_style = "raw"            # "raw", "smooth"
+disk_rotation_speed = 0.17        # 0.01 to 1.00
+playback_mode = "repeat queue"    # "list", "loop", "shuffle", "stop", "repeat queue"
+lyrics_alignment = "center"       # "center", "left", "right"
+lyrics_animation = "full"         # "full", "word by word", "line by line", "letter by letter", "active line only", "active word only"
+
+[logging]
+console_verbosity = "basic"       # "basic", "verbose"
+show_status_messages = true       # false silences bottom-of-screen notifications; still logs to Console overlay ('t')
+
+[autosave]
+enabled = true                    # resume exact song/position/queue/repeat/shuffle on launch
+indicator = true
+delay_in_sec = 30
+char = "•"                        # only the first UTF-8 character is used
+indicator_type = "blink"          # "blink", "color"
+color_1 = -1
+color_2 = -1
+
+[paths]
+local_music = [
+    "/data/data/com.termux/files/home/disk/Download",
+    "/data/data/com.termux/files/home/disk/Music",
+    "/data/data/com.termux/files/home/music",
+    "/data/data/com.termux/files/home/.cache/mousiki",
+]
+
+## hot-keys can also be mapped in settings while it's running  
+[hotkeys]
+setting = "s"
+navigate_up = "ARROW_KEY_UP"
+navigate_down = "ARROW_KEY_DOWN"
+play = "ENTER"
+play_next = "n"
+play_prev = "b"
+toggle_play_pause = "p"
+cycle_play_mode = "m"
+toggle_repeat = "r"
+toggle_shuffle = "z"              # reassigned from "m" to resolve collision with cycle_play_mode
+search = "/"
+search_online = "/s:"
+seek_forward = "ARROW_KEY_RIGHT"
+seek_backward = "ARROW_KEY_LEFT"
+volume_up = "+"
+volume_down = "-"
+queue_add = "a"
+queue_remove = "d"
+switch_cards = "TAB"
+filter_folder = "f"
+clear_filter = "c"
+quit = "q"
+reset_preference = "e"
+download_stream = "y"
+console = "t"
+refresh_ui = "k"
+retry_lyrics = "l"
+toggle_mute = "x"
+cheatsheet = "?"
+
+## fonts mapping are will never effect keybinding
+## any font can be mapped by using "[font.xx]" and keeping the strcture same
+## if a letter or language is mapped twice then it'll pick up the first one in the order
+[font.en]
+A = ["A", "a"]
+B = ["B", "b"]
+C = ["C", "c"]
+D = ["D", "d"]
+E = ["E", "e"]
+F = ["F", "f"]
+G = ["G", "g"]
+H = ["H", "h"]
+I = ["I", "i"]
+J = ["J", "j"]
+K = ["K", "k"]
+L = ["L", "l"]
+M = ["M", "m"]
+N = ["N", "n"]
+O = ["O", "o"]
+P = ["P", "p"]
+Q = ["Q", "q"]
+R = ["R", "r"]
+S = ["S", "s"]
+T = ["T", "t"]
+U = ["U", "u"]
+V = ["V", "v"]
+W = ["W", "w"]
+X = ["X", "x"]
+Y = ["Y", "y"]
+Z = ["Z", "z"]
+
+[font.num]
+1 = ["1"]
+2 = ["2"]
+3 = ["3"]
+4 = ["4"]
+5 = ["5"]
+6 = ["6"]
+7 = ["7"]
+8 = ["8"]
+9 = ["9"]
+0 = ["0"]
+
+## expanding examples
+## [font.eu]
+## [font.jp]

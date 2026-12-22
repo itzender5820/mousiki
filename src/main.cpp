@@ -1,6 +1,6 @@
 #include <clocale>
 #include "app.h"
-#include "http_client.h"
+#include "backend/networking/http_client.h"
 
 int main() {
     if (!std::setlocale(LC_ALL, "")) {

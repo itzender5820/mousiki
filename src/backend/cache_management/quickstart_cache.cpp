@@ -1,0 +1,372 @@
+#include "quickstart_cache.h"
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
+
+namespace muisc {
+
+namespace {
+
+constexpr const char* kMagicHeader = "MSK-QS-1";
+constexpr char kClipMagic[8] = {'M', 'S', 'K', 'Q', 'S', 'P', 'C', '1'};
+constexpr uint32_t kMaxClipStringLen = 4096;
+constexpr uint64_t kMaxClipSamples = 48000ULL * 30ULL;
+
+template <typename T>
+void write_pod(std::ostream& out, const T& val) {
+    out.write(reinterpret_cast<const char*>(&val), sizeof(T));
+}
+
+template <typename T>
+bool read_pod(std::istream& in, T& val) {
+    return static_cast<bool>(in.read(reinterpret_cast<char*>(&val), sizeof(T)));
+}
+
+void write_str(std::ostream& out, const std::string& s) {
+    uint32_t len = static_cast<uint32_t>(std::min<size_t>(s.size(), kMaxClipStringLen));
+    write_pod(out, len);
+    if (len > 0) {
+        out.write(s.data(), static_cast<std::streamsize>(len));
+    }
+}
+
+bool read_str(std::istream& in, std::string& s) {
+    uint32_t len = 0;
+    if (!read_pod(in, len) || len > kMaxClipStringLen) {
+        return false;
+    }
+    s.resize(len);
+    if (len == 0) {
+        return true;
+    }
+    return static_cast<bool>(in.read(&s[0], static_cast<std::streamsize>(len)));
+}
+
+std::string escape_field(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            default:
+                out += c;
+                break;
+        }
+    }
+    return out;
+}
+
+std::string unescape_field(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            char n = s[i + 1];
+            if (n == 't') {
+                out += '\t';
+                ++i;
+                continue;
+            }
+            if (n == 'n') {
+                out += '\n';
+                ++i;
+                continue;
+            }
+            if (n == 'r') {
+                out += '\r';
+                ++i;
+                continue;
+            }
+            if (n == '\\') {
+                out += '\\';
+                ++i;
+                continue;
+            }
+        }
+        out += s[i];
+    }
+    return out;
+}
+
+std::vector<std::string> split_tabs(const std::string& line) {
+    std::vector<std::string> fields;
+    size_t start = 0;
+    while (true) {
+        size_t pos = line.find('\t', start);
+        if (pos == std::string::npos) {
+            fields.push_back(line.substr(start));
+            break;
+        }
+        fields.push_back(line.substr(start, pos - start));
+        start = pos + 1;
+    }
+    return fields;
+}
+
+} // namespace
+
+fs::path quickstart_cache_path() {
+    const char* home = std::getenv("HOME");
+    fs::path base = home ? fs::path(home) : fs::path(".");
+    return base / ".cache" / "mousiki" / "quickstart" / "data.cache";
+}
+
+bool stat_file_sig(const fs::path& path, uint64_t& size_out, int64_t& mtime_out) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return false;
+    }
+    size_out = static_cast<uint64_t>(st.st_size);
+    mtime_out = static_cast<int64_t>(st.st_mtime);
+    return true;
+}
+
+bool load_quickstart_cache(std::vector<QuickstartEntry>& out) {
+    out.clear();
+    fs::path p = quickstart_cache_path();
+    std::error_code ec;
+    if (!fs::exists(p, ec)) {
+        return false;
+    }
+
+    std::ifstream in(p, std::ios::binary);
+    if (!in.is_open()) {
+        return false;
+    }
+
+    std::string line;
+    if (!std::getline(in, line)) {
+        return false;
+    }
+    if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+    }
+    if (line != kMagicHeader) {
+        return false;
+    }
+
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty()) {
+            continue;
+        }
+
+        auto fields = split_tabs(line);
+        if (fields.size() < 7) {
+            continue;
+        }
+
+        QuickstartEntry e;
+        e.path = unescape_field(fields[0]);
+        e.title = unescape_field(fields[1]);
+        e.folder = unescape_field(fields[2]);
+        e.artist = unescape_field(fields[3]);
+        if (e.path.empty()) {
+            continue;
+        }
+
+        try {
+            e.duration_sec = std::stod(fields[4]);
+            e.file_size = static_cast<uint64_t>(std::stoull(fields[5]));
+            e.mtime_sec = static_cast<int64_t>(std::stoll(fields[6]));
+        } catch (...) {
+            continue;
+        }
+
+        out.push_back(std::move(e));
+    }
+
+    return true;
+}
+
+bool save_quickstart_cache(const std::vector<QuickstartEntry>& entries) {
+    fs::path p = quickstart_cache_path();
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    if (ec) {
+        return false;
+    }
+
+    std::ostringstream oss;
+    oss << kMagicHeader << "\n";
+    for (const auto& e : entries) {
+        if (e.path.empty()) {
+            continue;
+        }
+        oss << escape_field(e.path) << "\t"
+            << escape_field(e.title) << "\t"
+            << escape_field(e.folder) << "\t"
+            << escape_field(e.artist) << "\t"
+            << e.duration_sec << "\t"
+            << e.file_size << "\t"
+            << e.mtime_sec << "\n";
+    }
+
+    const std::string payload = oss.str();
+    fs::path tmp = p;
+    tmp += ".tmp";
+
+    std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
+    if (!out.is_open()) {
+        return false;
+    }
+    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    out.close();
+    if (!out) {
+        return false;
+    }
+
+    ec.clear();
+    fs::rename(tmp, p, ec);
+    if (ec) {
+        // Cross-device or rename failure — fall back to direct write.
+        std::ofstream direct(p, std::ios::trunc | std::ios::binary);
+        if (!direct.is_open()) {
+            return false;
+        }
+        direct.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        direct.close();
+        if (!direct) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+fs::path quickstart_clip_path() {
+    const char* home = std::getenv("HOME");
+    fs::path base = home ? fs::path(home) : fs::path(".");
+    return base / ".cache" / "mousiki" / "quickstart" / "resume_clip.bin";
+}
+
+bool save_quickstart_clip(const QuickstartClip& clip) {
+    if (clip.samples.empty() || clip.sample_rate <= 0) {
+        return false;
+    }
+    fs::path p = quickstart_clip_path();
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    if (ec) {
+        return false;
+    }
+
+    fs::path tmp = p;
+    tmp += ".tmp";
+    std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
+    if (!out.is_open()) {
+        return false;
+    }
+
+    out.write(kClipMagic, sizeof(kClipMagic));
+    uint32_t sr = static_cast<uint32_t>(clip.sample_rate);
+    uint8_t is_local = clip.is_local ? 1 : 0;
+    uint64_t sample_count = static_cast<uint64_t>(clip.samples.size());
+    write_pod(out, sr);
+    write_pod(out, clip.start_sec);
+    write_pod(out, clip.total_sec);
+    write_pod(out, is_local);
+    write_str(out, clip.path);
+    write_str(out, clip.video_id);
+    write_str(out, clip.title);
+    write_str(out, clip.artist);
+    write_str(out, clip.location);
+    write_str(out, clip.format);
+    write_str(out, clip.sampling);
+    write_str(out, clip.file_size);
+    write_str(out, clip.year);
+    write_pod(out, sample_count);
+    out.write(reinterpret_cast<const char*>(clip.samples.data()),
+              static_cast<std::streamsize>(sample_count * sizeof(float)));
+    out.close();
+    if (!out) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+
+    ec.clear();
+    fs::rename(tmp, p, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
+bool load_quickstart_clip(QuickstartClip& out) {
+    out = QuickstartClip{};
+    fs::path p = quickstart_clip_path();
+    std::error_code ec;
+    if (!fs::exists(p, ec)) {
+        return false;
+    }
+
+    std::ifstream in(p, std::ios::binary);
+    if (!in.is_open()) {
+        return false;
+    }
+
+    char magic[sizeof(kClipMagic)]{};
+    if (!in.read(magic, sizeof(magic)) || std::memcmp(magic, kClipMagic, sizeof(magic)) != 0) {
+        return false;
+    }
+
+    uint32_t sr = 0;
+    uint8_t is_local = 1;
+    uint64_t sample_count = 0;
+    if (!read_pod(in, sr) || sr == 0 || sr > 192000) {
+        return false;
+    }
+    if (!read_pod(in, out.start_sec) || out.start_sec < 0.0) {
+        return false;
+    }
+    if (!read_pod(in, out.total_sec)) {
+        return false;
+    }
+    if (!read_pod(in, is_local)) {
+        return false;
+    }
+    if (!read_str(in, out.path) || !read_str(in, out.video_id) || !read_str(in, out.title) ||
+        !read_str(in, out.artist) || !read_str(in, out.location) || !read_str(in, out.format) ||
+        !read_str(in, out.sampling) || !read_str(in, out.file_size) || !read_str(in, out.year)) {
+        return false;
+    }
+    if (!read_pod(in, sample_count) || sample_count == 0 || sample_count > kMaxClipSamples) {
+        return false;
+    }
+
+    out.sample_rate = static_cast<int>(sr);
+    out.is_local = (is_local != 0);
+    out.samples.resize(static_cast<size_t>(sample_count));
+    if (!in.read(reinterpret_cast<char*>(out.samples.data()),
+                 static_cast<std::streamsize>(sample_count * sizeof(float)))) {
+        out.samples.clear();
+        return false;
+    }
+    return true;
+}
+
+void delete_quickstart_clip() {
+    std::error_code ec;
+    fs::remove(quickstart_clip_path(), ec);
+}
+
+} // namespace muisc

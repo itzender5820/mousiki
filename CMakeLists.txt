@@ -8,7 +8,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # ---------------------------------------------------------------------------
-# miniaudio.h — fetched at configure time (needs network on the build machine)
+# miniaudio.h — vendored in third_party/ (downloaded if missing)
 # ---------------------------------------------------------------------------
 set(MINIAUDIO_DIR "${CMAKE_SOURCE_DIR}/third_party")
 set(MINIAUDIO_HEADER "${MINIAUDIO_DIR}/miniaudio.h")
@@ -57,6 +57,33 @@ add_executable(mousiki ${MUISC_SOURCES} ${KISSFFT_SOURCES})
 target_include_directories(mousiki PRIVATE "${CMAKE_SOURCE_DIR}/src" "${MINIAUDIO_DIR}" "${KISSFFT_DIR}")
 
 # ---------------------------------------------------------------------------
+# Release optimizations
+# ---------------------------------------------------------------------------
+#
+#if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+#    target_compile_options(mousiki PRIVATE
+#        $<$<CONFIG:Release>:-DNDEBUG>
+#        $<$<CONFIG:Release>:-ffunction-sections>
+#        $<$<CONFIG:Release>:-fdata-sections>
+#        $<$<CONFIG:Release>:-flto=thin>
+#    )
+#
+#    target_link_options(mousiki PRIVATE
+#        $<$<CONFIG:Release>:-flto=thin>
+#        $<$<CONFIG:Release>:-Wl,--gc-sections>
+#    )
+#
+#elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+#    target_compile_options(mousiki PRIVATE
+#        $<$<CONFIG:Release>:-O3>
+#        $<$<CONFIG:Release>:-DNDEBUG>
+#        $<$<CONFIG:Release>:-ffunction-sections>
+#        $<$<CONFIG:Release>:-fdata-sections>
+#        $<$<CONFIG:Release>:-flto>
+#    )
+#endif()
+#
+# ---------------------------------------------------------------------------
 # Platform-specific audio backend wiring (compile-time selected)
 # miniaudio auto-detects backends at runtime, but we pin the preferred
 # backend per-platform here so the intended native API is what gets tried
@@ -66,19 +93,16 @@ find_package(Threads REQUIRED)
 target_link_libraries(mousiki PRIVATE Threads::Threads)
 
 # ---------------------------------------------------------------------------
-# libcurl — used by src/http_client.cpp for the two lyrics APIs (Better
-# Lyrics, LRCLIB). This is the only network client mousiki needs at
-# runtime now that yt-dlp ships as a standalone binary (see setup.sh) and
-# lyrics fetching no longer shells out to Python -- replacing both was
-# specifically to drop the Python/pip/pip3/pipx dependency that had been
-# the single biggest source of setup friction.
+# libcurl — used by src/backend/networking/http_client.cpp for the lyrics APIs.
+# This is the only network client mousiki needs at runtime now that yt-dlp
+# ships as a standalone binary (see setup.sh) and lyrics fetching no longer
+# shells out to Python.
 # ---------------------------------------------------------------------------
 find_package(CURL REQUIRED)
 target_link_libraries(mousiki PRIVATE CURL::libcurl)
 
-# zlib -- used by src/lyrics_fetcher.cpp's KuGou provider to inflate the
-# KRC lyrics blob it downloads (see decrypt_krc()/zlib_inflate_to_string()
-# there).
+# zlib -- used by src/backend/lyrics/lyrics_fetcher.cpp's KuGou provider to
+# inflate the KRC lyrics blob it downloads.
 find_package(ZLIB REQUIRED)
 target_link_libraries(mousiki PRIVATE ZLIB::ZLIB)
 

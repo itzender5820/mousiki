@@ -1,153 +1,123 @@
-<div align="center">Mousiki 🎵
+# Mousiki
 
-> [!NOTE]
-> **Developer note:** Mousiki is released under the Apache License 2.0.
-> You are free to use, modify, fork, re-distribute, and sell the software,
-> subject to the terms of the license.
+Fast, lean C++17 terminal music player built around a native POSIX TUI with minimal runtime dependencies.
 
-![Stars](https://img.shields.io/github/stars/itzender5820/mousiki?style=social)
-![License](https://img.shields.io/badge/License-Apache_2.0-pink.svg)
-![Language](https://img.shields.io/badge/Language-C++17-orange.svg)
-![Platform](https://img.shields.io/badge/Platform-Linux_%7C_Android_%7C_MacOS-brightgreen.svg)
-[![깃밥](https://www.gitbap.com/badge/itzender5820/mousiki.svg)](https://www.gitbap.com/r/itzender5820/mousiki)
-![Forks](https://img.shields.io/github/forks/itzender5820/mousiki?style=social)
+> **Design philosophy:** "Personal preference is not a compromise—it's the design goal."
 
-Mousiki is a terminal music player built from the ground up for people who prefer control, simplicity, and a keyboard. It's a
-fast, focused TUI (Terminal User Interface) without unnecessary interface layers — fully keyboard-driven and configurable, wit
-h spectrum visualizers, synced lyrics, and online streaming, all without leaving your terminal.
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Language](https://img.shields.io/badge/Language-C%2B%2B17-orange.svg)](CMakeLists.txt)
+[![Platform](https://img.shields.io/badge/Platform-Linux_%7C_Android_(Termux)_%7C_macOS-brightgreen.svg)](docs/INSTALLATION.md)
 
-``Personal preference is not a compromise—it's the design goal.``
-</div>
+---
 
-> [!NOTE]
-> **Development Status: Temporarily on Hold**
-> Upstream development for Mousiki are paused due to academic commitments.
-> * **Looking for more features?** Check out the actively maintained, full-featured fork **[Mousiki Plus](https://github.com/StSchwerdtfeger/mousiki-plus)** by [@StSchwerdtfeger](https://github.com/StSchwerdtfeger)
-> * **Looking for tiny and minimal?** This version stays lightweight
+## Snapshot
 
-<div along="center">
-## Preview
+| Property | Value |
+| --- | --- |
+| Version | `0.1.0` (`CMakeLists.txt`) |
+| Standard | C++17 (plus C for vendored `kissfft`) |
+| Audio Output | `miniaudio` (mono `f32`, OpenSL ES on Android, PulseAudio/ALSA → PipeWire on Linux, Core Audio on macOS) |
+| Decoding | In-process `miniaudio` (`wav`, `mp3`, `flac`, `ogg`) with `ffmpeg` subprocess fallback (`opus`, `aac`, `m4a`, `webm`, etc.) |
+| Duration Probing | Native `pread()` header parser (MP3, FLAC, MP4/M4A/AAC, OGG/Opus) + background `ffprobe` sweep |
+| UI & Visuals | Raw POSIX `termios` alt-screen TUI (`40..200` cols), rotating Braille disk art, 2048-pt `kiss_fftr` spectrum strip, Braille audio-reactive 3D sphere, dual-pass Braille waveform |
+| Online Media | `yt-dlp` subprocess (`posix_spawnp`) for YouTube search, streaming download to cache, and playlist bulk-add |
+| Lyrics Pipeline | Local sidecar `.lrc` → Better Lyrics (HTTPS, word-synced TTML) → KuGou (HTTP, KRC + `zlib`) → LRCLIB (HTTPS, line-synced) |
+| Submodule Status | `submodules/lyrics_pot/` is staged in-tree and **not yet linked** into the main binary |
+| Target OS Policy | POSIX-only (`CONTRIBUTING.md`: Linux, Android/Termux, macOS; OpenBSD untested) |
 
-![Mousiki Preview](./preview.gif)
+## Quick Build
 
-</div>
-
-## ✨ Features
-
-- **Local Music Playback:** Instantly browse and play your local music files.
-- **Online Search & Streaming:** Search and stream tracks directly from online sources.
-- **Synced Lyrics:** Real-time, word-by-word active lyrics highlighting as the song plays.
-- **Visualizers:** Real-time FFT spectrum, waveform rendering, and spinning disk art.
-- **Queue Management:** Effortless queueing, shuffling, and repeating.
-- **Highly Configurable:** Tweak colors, visualizer fluidity, animations, and hotkeys to match your exact workflow.
-
-## 🚀 Supported Platforms
-
-- **Native Support:** **Linux**, **macOS**, and **Android (Termux)**.
-- **Unverified Support:** *Windows WSL*. (Support for Windows is currently not verified because I don't have the hardware access needed to test and debug on that operating system. If you try it out and get it working, feel free to contribute!)
-
-## 🛠️ Getting Started
-<div align="center">
-  
-## Default Keybindings
-
-Configurable in `$HOME/.config/mousiki/config.txt`.
-
-### Search & Playback
-| Action | Keybinding | Description |
-| :--- | :--- | :--- |
-| **Local Search** | `/` | Filter and search local library |
-| **Online Stream Search** | `/s: <query>` | Search and stream music online |
-| **Download Stream** | `y` | Download currently streaming track |
-| **Play / Pause** | `p` (or `ENTER`) | Toggle playback |
-| **Next / Previous Track** | `n` / `b` | Skip between songs |
-| **Seek** | `ARROW_LEFT` / `ARROW_RIGHT` | Seek backward / forward |
-| **Volume** | `1` / `2` | Decrease / Increase volume |
-| **Shuffle / Repeat** | `m` / `r` | Toggle shuffle or repeat mode |
-
-### Navigation & Queue
-| Action | Keybinding | Description |
-| :--- | :--- | :--- |
-| **Navigate** | `ARROW_UP` / `ARROW_DOWN` | Move selection |
-| **Switch Tabs/Cards** | `TAB` | Cycle between UI panels |
-| **Add to Queue** | `a` | Enqueue selected track |
-| **Remove from Queue** | `d` | Dequeue selected track |
-| **Filter by Folder** | `f` | Apply folder filter |
-| **Clear Filter** | `c` | Reset active search/filters |
-| **Quit** | `q` | Exit application |
-
-</div>
-
-### Prerequisites & Installation
-
-Mousiki relies on a few external tools for audio fetching, decoding, and lyrics. The easiest way to get started is by running the setup script on macOS (requires [Homebrew](https://brew.sh)), Debian-based Linux, or Termux:
+**Build deps:** `cmake >= 3.16`, C++17/C compiler (`clang`/`clang++` or `gcc`/`g++`), `Threads`, `libcurl` dev headers, `zlib` dev headers.  
+**Runtime deps:** `ffmpeg` + `ffprobe`, `yt-dlp` (online search/stream/playlist).  
+**Vendored in `third_party/`:** `miniaudio.h`, `kissfft/`.
 
 ```bash
-# Clone the repository
-git clone https://github.com/itzender5820/mousiki.git
-cd mousiki
-
-# Run the setup script (installs dependencies, sets up config, and builds the app)
-bash setup.sh
-```
-
-If you're building manually, ensure you have `cmake`, a C++17 compiler, `ffmpeg`, `yt-dlp` (or let `setup.sh` fetch its standalone binary for you), and `libcurl` development headers (e.g. `libcurl4-openssl-dev` on Debian/Ubuntu) installed.
-
-### Running the App
-
-After a successful build, you can start the player with:
-```bash
+# Configure and build (explicit Release enables -Oz/-flto=thin on Clang or -O3/-flto on GCC)
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
 ./build/mousiki
 ```
 
-## ⚙️ Configuration
+> On Termux/Android, omitting `-DCMAKE_BUILD_TYPE=Release` may default to `RelWithDebInfo` via the toolchain.  
+> See [docs/INSTALLATION.md](docs/INSTALLATION.md) for per-distro packages, `setup.sh` caveats, and `MOUSIKI_YTDLP_PATH`.
 
-Your configuration file will be automatically generated at `$HOME/.config/mousiki/config.txt`. From there, you have complete freedom to customize Mousiki.
+## Core Controls (Browse Mode)
 
-### Adding Custom Music Paths
-You can easily tell Mousiki where to look for your music. Simply add multiple `LocalMusicPath` entries in your `config.txt`:
+| Key | Action | Key | Action |
+| --- | --- | --- | --- |
+| `Up` / `Down` | Move cursor in focused panel | `Tab` | Switch focus: list ↔ queue |
+| `Enter` | Play selected track | `p` | Play / pause |
+| `n` / `b` | Next (queue first) / previous track | `Left` / `Right` | Seek ±5s (list focus) |
+| `1` / `2` | Volume +5% / -5% | `x` | Mute / unmute (no pause) |
+| `m` | Cycle mode (`list`/`loop`/`shuffle`/`stop`/`repeat queue`) | `a` / `d` | Add to queue (or Bulk Add in queue focus) / remove |
+| `u` / `Left`(`D`) | Reorder queue item up / down (queue focus) | `/` | Live fuzzy local search; `/s:<q>` YouTube search |
+| `f` / `c` | Filter by folder / clear filter | `T` | Cycle sort (folder / title A–Z / artist A–Z) |
+| `w` | Toggle waveform style (`raw` / `smooth`) | `y` | Move cached stream to 1st `LocalMusicPath` |
+| `l` | Open Retry Lyrics override modal | `s` | Settings overlay (`s` saves & exits; `Esc`/`q` cancels) |
+| `t` / `?` | Console log overlay / cheatsheet | `k` / `Esc` / `q` | Force redraw / reset view / quit |
 
-```ini
-# Add as many custom paths as you need:
-LocalMusicPath=/custom/path
-LocalMusicPath=/home/user/Music
-```
+Browse-mode keys are currently hardcoded in `src/app.cpp`; see [docs/KEYBINDINGS.md](docs/KEYBINDINGS.md).
 
-## 🙏 Attribution & Dependencies
+## Runtime Paths (Current Implementation)
 
-Mousiki stands on the shoulders of giants. A huge thank you to the developers behind these awesome open-source projects that make Mousiki tick:
+| Purpose | Path | Lifecycle |
+| --- | --- | --- |
+| Configuration | `$HOME/.config/mousiki/config.txt` | Rewritten canonically on exit (`settings.cpp`) |
+| Legacy config fallback | `$HOME/.config/mousiki/settings.txt` | Read only if `config.txt` is absent |
+| Audio cache | `$HOME/.cache/mousiki/` | Disposable; auto-appended to scan paths |
+| Session snapshot | `$HOME/.cache/mousiki/snapshot/snapshot.json` | Atomic `.tmp` + rename; consumed once on launch |
+| Quickstart track cache | `$HOME/.cache/mousiki/quickstart/data.cache` | Instant frame-1 track/duration cache (`MSK-QS-1`); verified on startup |
+| Quickstart resume clip | `$HOME/.cache/mousiki/quickstart/resume_clip.bin` | Up to 7 s mono `f32` PCM (`MSKQSPC1`) saved on exit; consumed once on launch |
+| Session log | `$HOME/.cache/mousiki/logs/console.log` | Truncated on every launch (800-line in-memory cap) |
+| Sidecar lyrics | `<track_dir>/<track_stem>.lrc` | Cached next to local or cached audio file |
+| Managed `yt-dlp` | `$HOME/.local/share/mousiki/bin/yt-dlp` | Non-Termux standalone binary installed by `setup.sh` |
 
-- **[miniaudio](https://github.com/mackron/miniaudio):** An incredible single-file audio playback and capture library.
-- **[kissfft](https://github.com/mborgerding/kissfft):** A wonderfully simple and lightweight real-input FFT library (powering the spectrum visualizer).
-- **[yt-dlp](https://github.com/yt-dlp/yt-dlp):** The backend magic for our online search and streaming capabilities.
-- **libcurl:** used directly (no Python) to fetch synced lyrics from Better Lyrics (primary) and [LRCLIB](https://lrclib.net) (fallback). yt-dlp handles all YouTube search/streaming; setup.sh installs its standalone binary, so no Python is needed for that either.
-- **[FFmpeg](https://ffmpeg.org/):** The Swiss army knife of multimedia handling.
+> `config.example.toml` and the extended XDG layout in [docs/FILESYSTEM.md](docs/FILESYSTEM.md) describe the planned target layout; they are not yet active in code.
 
-<div align="center">
+## Repository Layout
 
-## 📜 License
+| Path | Responsibility |
+| --- | --- |
+| `src/main.cpp`, `src/app.{h,cpp}` | Entry point (`setlocale`, `curl_global_init`), `App` event loop, rendering, overlays, async coordination |
+| `src/backend/audio_pipeline/` | `audio_backend`, `miniaudio_impl`, `player`, `streaming_pcm`, `native_duration` |
+| `src/backend/online_music/` | `local_source`, `online_source`, `youtube_source` |
+| `src/backend/lyrics/` | Native `lyrics_fetcher` (Better Lyrics, KuGou, LRCLIB, sidecar `.lrc`) |
+| `src/backend/networking/` | `libcurl` HTTP client (`http_client`) |
+| `src/backend/metadata_probe/` | `ffprobe` track/row metadata extraction |
+| `src/backend/cache_management/` | Filename sanitization, cache lookup (`cache_manager`), quickstart track/duration cache (`quickstart_cache`) |
+| `src/backend/snapshot/` | JSON session persistence (`snapshot`) |
+| `src/common/` | `settings`, `process_util`, `tiny_json`, `logging/`, `ligature_handling/`, `text_sanitizer/` |
+| `src/frontend/` | `terminal_ui/`, `artworks/`, `progress_bar/`, `visualizer/` |
+| `third_party/` | Vendored `miniaudio.h` (Unlicense/MIT-0) and `kissfft/` (BSD-3-Clause) |
+| `submodules/lyrics_pot/` | Standalone C++20 `lyrics-plus` port (not yet integrated) |
+| `docs/` | Technical documentation |
 
-This project is open-sourced under the [Apache License 2.0](LICENSE). 
+## Documentation Index
 
-## Star History
+- [ARCHITECTURE.md](docs/ARCHITECTURE.md) — Threading, pipelines, module map, platform backends
+- [INSTALLATION.md](docs/INSTALLATION.md) — Dependencies, platform setup, build flags, `setup.sh`
+- [USAGE.md](docs/USAGE.md) — Workflows, search, queue, Bulk Add, lyrics retry, overlays
+- [KEYBINDINGS.md](docs/KEYBINDINGS.md) — Active bindings per mode and `HKey*` config keys
+- [CONFIGURATION.md](docs/CONFIGURATION.md) — `config.txt` syntax, full key reference, env vars
+- [THEMING.md](docs/THEMING.md) — ANSI 256 color model, gradients, built-in presets, `font_en`
+- [FILESYSTEM.md](docs/FILESYSTEM.md) — Current runtime paths vs target POSIX layout spec
+- [FEATURES.md](docs/FEATURES.md) — Implemented, in-progress, planned, and excluded features
+- [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) — Build, audio, `yt-dlp`, lyrics, and terminal fixes
+- [FAQ.md](docs/FAQ.md) — Design rationale and common questions
 
-<a href="https://www.star-history.com/?repos=itzender5820%2Fmousiki&type=date&legend=top-left">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=itzender5820/mousiki&type=date&theme=dark&legend=top-left" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=itzender5820/mousiki&type=date&legend=top-left" />
-    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=itzender5820/mousiki&type=date&legend=top-left" />
-  </picture>
-</a>
+## Project Policies & Attribution
 
----
-*Crafted with ❤️ for the terminal by [itzender5820](https://github.com/itzender5820)*
+- [SUPPORT.md](SUPPORT.md) — `MSK-*` error-code registry, CLI exit codes, UI box specs, contacts
+- [CONTRIBUTING.md](CONTRIBUTING.md) — POSIX-only policy, formatting, submodule and PR rules
+- [SECURITY.md](SECURITY.md) — Vulnerability disclosure, scope, current attack surfaces
+- [KNOWN-ISSUES.md](KNOWN-ISSUES.md) — Verified limitations and active technical debt
+- [CHANGELOG.md](CHANGELOG.md) — Unreleased migration notes
+- [NOTICE](NOTICE) & [LICENSE](LICENSE) — Apache 2.0 and third-party notices
 
+### Key Dependencies
 
-<p align="center">
-  <img
-    src="https://raw.githubusercontent.com/mayankchaudhary26/Cool-Readme-ideas/refs/heads/master/data/trust%20me.gif"
-    alt="Trust me"
-  />
-</p>
-
-</div>
+- **[miniaudio](https://github.com/mackron/miniaudio)** — single-header audio I/O & decoding (Public Domain / MIT-0)
+- **[kissfft](https://github.com/mborgerding/kissfft)** — real-input FFT for spectrum analysis (BSD-3-Clause)
+- **[libcurl](https://curl.se/libcurl/)** & **[zlib](https://zlib.net/)** — native HTTPS/HTTP lyrics fetching & KuGou KRC inflation
+- **[FFmpeg](https://ffmpeg.org/)** (`ffmpeg`/`ffprobe`) — fallback decoding and metadata probing
+- **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** — YouTube search, playlist enumeration, and audio retrieval
