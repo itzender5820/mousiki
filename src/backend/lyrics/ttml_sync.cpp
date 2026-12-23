@@ -373,6 +373,31 @@ void assign_agents_and_implicit_ends(ParsedLyrics& parsed,
     }
 }
 
+bool parse_strict_unsigned_double(const std::string& s, double& out) {
+    if (s.empty()) return false;
+    bool has_digit = false;
+    bool has_dot = false;
+    for (unsigned char c : s) {
+        if (std::isdigit(c)) {
+            has_digit = true;
+        } else if (c == '.' && !has_dot) {
+            has_dot = true;
+        } else {
+            return false; // rejects '-', '+', whitespace, 'NaN', 'inf', trailing junk
+        }
+    }
+    if (!has_digit) return false;
+    try {
+        size_t consumed = 0;
+        double v = std::stod(s, &consumed);
+        if (consumed != s.size() || !std::isfinite(v) || v < 0.0) return false;
+        out = v;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 } // namespace
 
 bool is_ttml_content(const std::string& content) {
@@ -409,7 +434,7 @@ bool is_ttml_content(const std::string& content) {
 
 bool parse_ttml_time(const std::string& value, double& out_sec) {
     std::string t = trim_copy(value);
-    if (t.empty()) return false;
+    if (t.empty() || t[0] == '-' || t[0] == '+') return false;
 
     // Offset time expressions (TTML 1/2): "12.5s", "450ms", "1.5m", "0.5h".
     if (t.find(':') == std::string::npos && std::isalpha(static_cast<unsigned char>(t.back()))) {
@@ -426,14 +451,12 @@ bool parse_ttml_time(const std::string& value, double& out_sec) {
             else return false;
             num = t.substr(0, t.size() - 1);
         }
-        try {
-            double v = std::stod(num) * mult;
-            if (!std::isfinite(v) || v < 0.0) return false;
-            out_sec = v;
-            return true;
-        } catch (...) {
-            return false;
-        }
+        double base = 0.0;
+        if (!parse_strict_unsigned_double(num, base)) return false;
+        double v = base * mult;
+        if (!std::isfinite(v) || v < 0.0) return false;
+        out_sec = v;
+        return true;
     }
 
     std::vector<std::string> parts;
@@ -448,23 +471,23 @@ bool parse_ttml_time(const std::string& value, double& out_sec) {
     }
     parts.push_back(cur);
 
-    try {
-        double sec = 0.0;
-        if (parts.size() == 3) {
-            sec = std::stod(parts[0]) * 3600.0 + std::stod(parts[1]) * 60.0 + std::stod(parts[2]);
-        } else if (parts.size() == 2) {
-            sec = std::stod(parts[0]) * 60.0 + std::stod(parts[1]);
-        } else if (parts.size() == 1) {
-            sec = std::stod(parts[0]);
-        } else {
-            return false;
-        }
-        if (!std::isfinite(sec) || sec < 0.0) return false;
-        out_sec = sec;
-        return true;
-    } catch (...) {
-        return false;
+    if (parts.size() < 1 || parts.size() > 3) return false;
+    double parsed[3] = {0.0, 0.0, 0.0};
+    for (size_t idx = 0; idx < parts.size(); ++idx) {
+        if (!parse_strict_unsigned_double(parts[idx], parsed[idx])) return false;
     }
+
+    double sec = 0.0;
+    if (parts.size() == 3) {
+        sec = parsed[0] * 3600.0 + parsed[1] * 60.0 + parsed[2];
+    } else if (parts.size() == 2) {
+        sec = parsed[0] * 60.0 + parsed[1];
+    } else {
+        sec = parsed[0];
+    }
+    if (!std::isfinite(sec) || sec < 0.0) return false;
+    out_sec = sec;
+    return true;
 }
 
 ParsedLyrics parse_ttml_lyrics(const std::string& raw_ttml) {

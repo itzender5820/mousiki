@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <unordered_map>
@@ -50,6 +51,10 @@ struct Settings {
     // Maps ASCII letter → {uppercase_display, lowercase_display}.
     // Empty map = use default ASCII glyphs.
     std::unordered_map<char, std::pair<std::string, std::string>> font_map;
+    // General Unicode-to-Unicode glyph remap table (source codepoint -> UTF-8
+    // replacement). Populated from [font.num], [font.map], and non-ASCII or
+    // codepoint keys in [font.*] tables.
+    std::unordered_map<uint32_t, std::string> unicode_glyph_map;
     // Raw lines of the config file's trailing ClassTextAboutApp={...}; block
     // -- the About App tab displays these verbatim rather than a hardcoded
     // string, so editing the config file's own about-text actually changes
@@ -176,10 +181,13 @@ const char* play_mode_name(int mode);
 // ("cyan", "white", ...) to the new bare-number scheme.
 std::string normalize_color_value(const std::string& value);
 
+// Returns true when NO_COLOR is set to a non-empty value (https://no-color.org/).
+bool no_color_enabled();
+
 // ANSI SGR escape for a color value. The value must be a bare decimal
 // string "0".."255" (a 256-color palette index); "0" or empty means no
-// color at all (returns ""). Anything unparsable is also treated as "no
-// color" rather than erroring.
+// color at all (returns ""). Out-of-range or unparsable values return "".
+// Returns "" unconditionally when no_color_enabled() is true.
 std::string ansi_for(const std::string& color_name, bool bold = true);
 
 // Background-color counterpart to ansi_for(). Same "0"/empty = no
@@ -219,6 +227,11 @@ std::string parse_ansi256_brightness(const std::string& value);
 std::string apply_font_map(const std::string& text,
                             const std::unordered_map<char, std::pair<std::string, std::string>>& font_map);
 
+// Single-pass UTF-8 glyph remap helper: applies `unicode_glyph_map`
+// (codepoint -> UTF-8 replacement) and ASCII `font_map` (A-Z -> {upper, lower}).
+// Unmapped codepoints pass through unchanged.
+std::string remap_glyphs(const std::string& text, const Settings& settings);
+
 // Prebaked themes.
 const std::vector<std::string>& theme_names();
 void apply_theme(Settings& s, const std::string& theme_name);
@@ -226,8 +239,9 @@ void apply_theme(Settings& s, const std::string& theme_name);
 // Default hotkey bindings — used when config.txt doesn't specify them.
 void apply_default_hotkeys(Settings& s);
 
-// Config file path and I/O. Uses config.txt format (: and == separators).
-// Falls back to reading legacy settings.txt if config.txt doesn't exist.
+// Config file path and I/O. Uses $HOME/.config/mousiki/config.toml (TOML).
+// Falls back to migrating legacy config.txt or settings.txt when config.toml
+// does not exist yet.
 fs::path config_path();
 Settings load_settings();
 void save_settings(const Settings& s);

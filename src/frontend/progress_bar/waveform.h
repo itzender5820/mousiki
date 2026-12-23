@@ -1,8 +1,11 @@
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <sys/types.h>
 #include <vector>
 #include "backend/audio_pipeline/streaming_pcm.h"
 
@@ -79,10 +82,23 @@ private:
     std::vector<float> raw_rms_;
 };
 
+// Cooperative cancellation handle for stream_decode_ffmpeg() and its
+// fallback ffmpeg subprocess so shutdown or track switches terminate and
+// reap the child process cleanly without PID-reuse races.
+struct DecodeControl {
+    std::atomic<bool> cancel{false};
+    std::mutex pid_mutex;
+    pid_t active_pid = -1;
+
+    void request_cancel();
+    bool is_cancelled() const { return cancel.load(std::memory_order_acquire); }
+};
+
 // Decodes into `pcm` as data becomes available (miniaudio first, ffmpeg
-// fallback for Opus/WebM/etc.). Runs on the calling thread until done.
-// `on_chunk`, if given, is invoked after each chunk is appended.
+// fallback for Opus/WebM/etc.). Runs on the calling thread until done or
+// cancelled via `control`. `on_chunk`, if given, is invoked after each chunk.
 void stream_decode_ffmpeg(const fs::path& file_path, StreamingPcm& pcm,
-                           const std::function<void(const float*, size_t)>& on_chunk = nullptr);
+                           const std::function<void(const float*, size_t)>& on_chunk = nullptr,
+                           DecodeControl* control = nullptr);
 
 } // namespace muisc

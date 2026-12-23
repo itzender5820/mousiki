@@ -1,6 +1,6 @@
 # Keybindings Reference
 
-> Browse-mode actions dispatch through `App::resolve_hotkey_action()` using `HKey*` values loaded from `config.txt` (or edited in Settings → Reference). Non-`HKey` built-ins (`u`/`U`, `w`/`W`, `r`/`R`, `T`, `Esc`) remain active unless overridden by an explicit `HKey*` binding.
+> Browse-mode actions dispatch through `App::resolve_hotkey_action()` using hotkey values loaded from `[hotkeys]` in `config.toml` (mapped to `HKey*` internally, or edited in Settings → Reference). Non-`HKey` built-ins (`u`/`U`, `w`/`W`, `r`/`R`, `T`, `Esc`) remain active unless overridden by an explicit binding.
 
 ---
 
@@ -38,7 +38,7 @@
 | `?` | Open Cheatsheet overlay | Displays configured `HKey*` bindings |
 | `k` / `K` | Refresh UI | Forces full redraw on next frame |
 | `Esc` | Reset view to full local library | Clears search query, folder filter, and online view |
-| `q` / `Q` | Quit | Exits cleanly and writes `config.txt` |
+| `q` / `Q` | Quit | Exits cleanly and writes `config.toml` |
 
 > **Terminal input note:** `TerminalIO::poll_key()` decodes CSI/SS3 escape sequences into isolated `KeyCode` values (`>= 1000`: `KEY_UP`, `KEY_DOWN`, `KEY_RIGHT`, `KEY_LEFT`, `KEY_HOME`, `KEY_END`, `KEY_INSERT`, `KEY_DELETE`, `KEY_PAGE_UP`, `KEY_PAGE_DOWN`, `KEY_SHIFT_TAB`). Arrow keys never collide with `'A'`/`'B'`/`'C'`/`'D'`, and unknown/modified escape sequences are consumed cleanly instead of leaking trailing bytes.
 
@@ -63,7 +63,7 @@
 | `Up` / `Down` | Move row cursor (scrolls text on `ABOUT APP`) |
 | `Left` / `Right` | `COLORS`: switch FG/BG column; `ON/OFF` & `ANIMATION`: quick-cycle option |
 | `Enter` | Edit highlighted cell (font-map rows on `REFERENCE` are read-only) |
-| `s` / `S` | Save `config.txt` and return to Browse mode |
+| `s` / `S` | Save `config.toml` and return to Browse mode |
 | `Esc` / `q` / `Q` | Return to Browse mode without explicit save (note `KI-07`) |
 
 ---

@@ -389,12 +389,14 @@ echo "======== Configuring Mousiki ========"
 CONFIG_DIR="$HOME/.config/mousiki"
 mkdir -p "$CONFIG_DIR"
 
-if [ ! -f "$CONFIG_DIR/config.txt" ]; then
-    if [ -f config.txt ]; then
-        cp config.txt "$CONFIG_DIR/config.txt"
-        echo "Created $CONFIG_DIR/config.txt"
+if [ ! -f "$CONFIG_DIR/config.toml" ]; then
+    if [ -f "$CONFIG_DIR/config.txt" ]; then
+        echo "Existing legacy config found at $CONFIG_DIR/config.txt; mousiki will migrate it to config.toml on exit."
+    elif [ -f config.example.toml ]; then
+        cp config.example.toml "$CONFIG_DIR/config.toml"
+        echo "Created $CONFIG_DIR/config.toml"
     else
-        echo "No config.txt template in repo; mousiki will use built-in defaults and save $CONFIG_DIR/config.txt on exit."
+        echo "No config.example.toml template in repo; mousiki will use built-in defaults and save $CONFIG_DIR/config.toml on exit."
     fi
 else
     echo "Existing config found. Keeping current file."

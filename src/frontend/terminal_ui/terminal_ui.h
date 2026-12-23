@@ -36,9 +36,9 @@ public:
     void restore();
 
     // Non-blocking single "logical" key read. Parses CSI/SS3 escape sequences
-    // into isolated KeyCode values (>= 1000) and consumes unknown/modified
-    // escape sequences cleanly instead of leaking trailing bytes. Returns
-    // KEY_NONE (0) when no key is ready.
+    // into isolated KeyCode values (>= 1000). A bare ESC rapidly followed by a
+    // non-CSI/SS3 byte (e.g. Esc then 'q') queues that byte for the next poll
+    // instead of dropping both as KEY_NONE. Returns KEY_NONE (0) when no key is ready.
     int poll_key();
 
     int rows() const;
@@ -46,6 +46,7 @@ public:
 
 private:
     bool raw_mode_active_ = false;
+    int pending_key_ = KEY_NONE;
     void reassert_raw_mode(); // see poll_key()'s definition for why this exists
 };
 

@@ -28,8 +28,7 @@ I usually develop and manage Mousiki's Git history locally, and it has been abou
   - `src/frontend/visualizer/oscilloscope_visualizer.{h,cpp}`, `src/frontend/visualizer/visualizer.h`
   - `tests/broken_audio.cpp`, `tests/stub_pcm.cpp` (no automated test suite wired into `CMakeLists.txt` yet — `KI-21`)
 - **Config & docs plans not yet wired into runtime:**
-  - [config.example.toml](config.example.toml) — planned TOML config schema (`KI-02`); runtime still reads/writes `$HOME/.config/mousiki/config.txt`.
-  - [docs/FILESYSTEM.md](docs/FILESYSTEM.md) (Section 2) — final planned XDG directory layout (`.cache/mousiki/{lrc,music}`, `.config/mousiki/config.toml`, `.local/lib/mousiki/`, `.local/share/mousiki/{playlist,profile,usr}`, `.local/state/mousiki/{last_session.toml,logs,user_history.toml}`); runtime still uses Section 1 paths (`KI-19`).
+  - [docs/FILESYSTEM.md](docs/FILESYSTEM.md) (Section 2) — final planned XDG directory layout (`.cache/mousiki/{lrc,music}`, `.local/lib/mousiki/`, `.local/share/mousiki/{playlist,profile,usr}`, `.local/state/mousiki/{last_session.toml,logs,user_history.toml}`); runtime still uses Section 1 paths (`KI-19`) except `config.toml`, which is now active.
   - [SUPPORT.md](SUPPORT.md) — `MSK-*` error-code registry; only `MSK-PLY005` is currently emitted in source, while other messages remain free-form (`KI-12`).
   - [docs/FEATURES.md](docs/FEATURES.md) — planned features not yet implemented (playlists, favorites & liked songs, gapless playback & crossfade, 16-band EQ / audio effects / spatial audio, ReplayGain / volume normalization, metadata editing, manual lyrics editing & offset, MusicBrainz scrobbling, Discord RPC, AI lyrics transcription, detachable UI & widgets, listen together & radio mode, sleep mode, `mousiki-sdk` / `mousiki-ndk` plugin API, profile / friends list / plugin store, config export / import, and memory usage screen).
 - **Planned integration not present in this tree:** `submodules/lyrics_pot/` is referenced in roadmap/policy docs for future integration, but is not included in this checkout or linked from `CMakeLists.txt`.
@@ -88,8 +87,8 @@ Browse-mode keys are currently hardcoded in `src/app.cpp`; see [docs/KEYBINDINGS
 
 | Purpose | Path | Lifecycle |
 | --- | --- | --- |
-| Configuration | `$HOME/.config/mousiki/config.txt` | Rewritten canonically on exit (`settings.cpp`) |
-| Legacy config fallback | `$HOME/.config/mousiki/settings.txt` | Read only if `config.txt` is absent |
+| Configuration | `$HOME/.config/mousiki/config.toml` | Canonical TOML rewritten atomically on exit (`settings.cpp`) |
+| Legacy config fallback | `$HOME/.config/mousiki/config.txt`, `settings.txt` | Read only if `config.toml` is absent |
 | Audio cache | `$HOME/.cache/mousiki/` | Disposable; auto-appended to scan paths |
 | Session snapshot | `$HOME/.cache/mousiki/snapshot/snapshot.json` | Atomic `.tmp` + rename; consumed once on launch |
 | Quickstart track cache | `$HOME/.cache/mousiki/quickstart/data.cache` | Instant frame-1 track/duration cache (`MSK-QS-1`); verified on startup |
@@ -98,7 +97,7 @@ Browse-mode keys are currently hardcoded in `src/app.cpp`; see [docs/KEYBINDINGS
 | Sidecar lyrics | `<track_dir>/<track_stem>.lrc` | Cached next to local or cached audio file |
 | Managed `yt-dlp` | `$HOME/.local/share/mousiki/bin/yt-dlp` | Non-Termux standalone binary installed by `setup.sh` |
 
-> `config.example.toml` and the extended XDG layout in [docs/FILESYSTEM.md](docs/FILESYSTEM.md) describe the planned target layout; they are not yet active in code.
+> The extended XDG layout in [docs/FILESYSTEM.md](docs/FILESYSTEM.md) describes the planned target layout (only `config.toml` is active in code so far).
 
 ## Repository Layout
 
@@ -112,7 +111,7 @@ Browse-mode keys are currently hardcoded in `src/app.cpp`; see [docs/KEYBINDINGS
 | `src/backend/metadata_probe/` | `ffprobe` track/row metadata extraction |
 | `src/backend/cache_management/` | Filename sanitization, cache lookup (`cache_manager`), quickstart track/duration cache (`quickstart_cache`) |
 | `src/backend/snapshot/` | JSON session persistence (`snapshot`) |
-| `src/common/` | `settings`, `process_util`, `tiny_json`, `logging/`, `ligature_handling/`, `text_sanitizer/` |
+| `src/common/` | `settings`, `process_util`, `tiny_json`, `tiny_toml`, `logging/`, `ligature_handling/`, `text_sanitizer/` |
 | `src/frontend/` | `terminal_ui/`, `artworks/`, `progress_bar/`, `visualizer/` |
 | `third_party/` | Vendored `miniaudio.h` (Unlicense/MIT-0) and `kissfft/` (BSD-3-Clause) |
 | `submodules/lyrics_pot/` | Planned C++20 `lyrics-plus` integration (not present in this checkout or linked) |
@@ -124,7 +123,7 @@ Browse-mode keys are currently hardcoded in `src/app.cpp`; see [docs/KEYBINDINGS
 - [INSTALLATION.md](docs/INSTALLATION.md) — Dependencies, platform setup, build flags, `setup.sh`
 - [USAGE.md](docs/USAGE.md) — Workflows, search, queue, Bulk Add, lyrics retry, overlays
 - [KEYBINDINGS.md](docs/KEYBINDINGS.md) — Active bindings per mode and `HKey*` config keys
-- [CONFIGURATION.md](docs/CONFIGURATION.md) — `config.txt` syntax, full key reference, env vars
+- [CONFIGURATION.md](docs/CONFIGURATION.md) — `config.toml` schema, full key reference, legacy migration, env vars
 - [THEMING.md](docs/THEMING.md) — ANSI 256 color model, gradients, built-in presets, `font_en`
 - [FILESYSTEM.md](docs/FILESYSTEM.md) — Current runtime paths vs target POSIX layout spec
 - [FEATURES.md](docs/FEATURES.md) — Implemented, in-progress, planned, and excluded features

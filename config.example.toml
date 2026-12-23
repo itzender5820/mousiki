@@ -21,6 +21,7 @@ playing_fg = 245
 playing_bg = -1
 cursor_fg = -1
 cursor_bg = 240
+pl_active_bg = -1                 # overrides playing_bg for active row when set
 
 [colors.queue]
 inactive_fg = 255
@@ -37,6 +38,9 @@ active_line_fg = 251
 active_line_bg = -1
 active_word_fg = 255
 active_word_bg = 0
+lyr_inactive_fg = -1              # overrides inactive_fg when set
+lyr_active_line_fg = -1           # overrides active_line_fg when set
+lyr_active_word_fg = -1           # overrides active_word_fg when set
 
 [element.ui]
 disk = true
@@ -66,6 +70,8 @@ disk_rotation_speed = 0.17        # 0.01 to 1.00
 playback_mode = "repeat queue"    # "list", "loop", "shuffle", "stop", "repeat queue"
 lyrics_alignment = "center"       # "center", "left", "right"
 lyrics_animation = "full"         # "full", "word by word", "line by line", "letter by letter", "active line only", "active word only"
+listing_style = 1                 # 1 (legacy), 2 (new)
+sort_as = "abc"                   # "az", "za", "abc"
 
 [logging]
 console_verbosity = "basic"       # "basic", "verbose"
@@ -82,10 +88,9 @@ color_2 = -1
 
 [paths]
 local_music = [
-    "/data/data/com.termux/files/home/disk/Download",
-    "/data/data/com.termux/files/home/disk/Music",
-    "/data/data/com.termux/files/home/music",
-    "/data/data/com.termux/files/home/.cache/mousiki",
+    "~/Music",
+    "~/disk/Music",
+    "~/.cache/mousiki",
 ]
 
 ## hot-keys can also be mapped in settings while it's running  
@@ -166,3 +171,8 @@ Z = ["Z", "z"]
 ## expanding examples
 ## [font.eu]
 ## [font.jp]
+##
+## General Unicode-to-Unicode glyph remapping (supports literal chars or U+XXXX / 0xXXXX):
+## [font.map]
+## "é" = "e"
+## "U+266A" = "♫"

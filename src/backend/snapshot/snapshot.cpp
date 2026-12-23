@@ -1,5 +1,8 @@
 #include "snapshot.h"
 #include "common/tiny_json.h"
+#include <algorithm>
+#include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -22,6 +25,12 @@ static Value track_to_json(const SnapshotTrack& t) {
     v.set("title", Value::make_str(t.title));
     v.set("artist", Value::make_str(t.artist));
     return v;
+}
+
+static int safe_double_to_int(double v, int def) {
+    if (!std::isfinite(v)) return def;
+    double clamped = std::clamp(v, static_cast<double>(INT_MIN), static_cast<double>(INT_MAX));
+    return static_cast<int>(clamped);
 }
 
 static SnapshotTrack track_from_json(const Value& v) {
@@ -56,13 +65,16 @@ bool load_snapshot(SnapshotData& out) {
             d.now_playing = track_from_json(*np);
         }
     }
-    if (auto* p2 = root.find("position_sec")) d.position_sec = p2->as_number(0.0);
-    if (auto* p2 = root.find("play_mode")) d.play_mode = static_cast<int>(p2->as_number(0));
+    if (auto* p2 = root.find("position_sec")) {
+        double pos = p2->as_number(0.0);
+        d.position_sec = std::isfinite(pos) ? pos : 0.0;
+    }
+    if (auto* p2 = root.find("play_mode")) d.play_mode = safe_double_to_int(p2->as_number(0), 0);
     if (auto* p2 = root.find("muted")) d.muted = p2->as_bool(false);
-    if (auto* p2 = root.find("volume")) d.volume = static_cast<int>(p2->as_number(70));
+    if (auto* p2 = root.find("volume")) d.volume = safe_double_to_int(p2->as_number(70), 70);
     if (auto* p2 = root.find("cursor_is_local")) d.cursor_is_local = p2->as_bool(true);
-    if (auto* p2 = root.find("cursor_index")) d.cursor_index = static_cast<int>(p2->as_number(0));
-    if (auto* p2 = root.find("cursor_scroll")) d.cursor_scroll = static_cast<int>(p2->as_number(0));
+    if (auto* p2 = root.find("cursor_index")) d.cursor_index = safe_double_to_int(p2->as_number(0), 0);
+    if (auto* p2 = root.find("cursor_scroll")) d.cursor_scroll = safe_double_to_int(p2->as_number(0), 0);
     if (auto* qp = root.find("queue")) {
         if (qp->type == Type::Array) {
             for (const auto& item : qp->arr) d.queue.push_back(track_from_json(item));
@@ -102,18 +114,32 @@ void save_snapshot(const SnapshotData& data) {
     // into place so a crash or kill mid-write can't leave a
     // half-written, unparseable snapshot.json behind (fs::rename on the
     // same filesystem is atomic).
+    const std::string payload = write(root);
     fs::path tmp = p;
     tmp += ".tmp";
     std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
     if (!out.is_open()) return;
-    out << write(root);
+    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    out.flush();
+    const bool write_ok = static_cast<bool>(out);
     out.close();
+    if (!write_ok || !out) {
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
+        return;
+    }
+    ec.clear();
     fs::rename(tmp, p, ec);
     if (ec) {
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
         // Cross-device or other rename failure -- fall back to a direct
         // write rather than leaving nothing behind at all.
         std::ofstream direct(p, std::ios::trunc | std::ios::binary);
-        if (direct.is_open()) direct << write(root);
+        if (direct.is_open()) {
+            direct.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            direct.flush();
+        }
     }
 }
 

@@ -16,8 +16,9 @@ All paths below are derived from `$HOME` (falling back to `.` if `$HOME` is unse
 $HOME/
 ├── .config/
 │   └── mousiki/
-│       ├── config.txt             # Active config (read on launch, rewritten on exit)
-│       └── settings.txt           # Legacy fallback (read only if config.txt is absent)
+│       ├── config.toml            # Active TOML config (read on launch, rewritten on exit)
+│       ├── config.txt             # Legacy fallback (read only if config.toml is absent)
+│       └── settings.txt           # Legacy fallback (read only if config.toml and config.txt are absent)
 │
 ├── .cache/
 │   └── mousiki/
@@ -40,7 +41,8 @@ $HOME/
 
 | Path | Source Module | Disposable | Notes |
 | --- | --- | --- | --- |
-| `$HOME/.config/mousiki/config.txt` | `src/common/settings.cpp` | No | Canonical format rewritten on exit (`save_settings()`). |
+| `$HOME/.config/mousiki/config.toml` | `src/common/settings.cpp` | No | Canonical TOML format rewritten atomically on exit (`save_settings()`). |
+| `$HOME/.config/mousiki/config.txt` | `src/common/settings.cpp` | No | Read-only migration fallback if `config.toml` is absent. |
 | `$HOME/.config/mousiki/settings.txt` | `src/common/settings.cpp` | No | Read-only migration fallback. |
 | `$HOME/.cache/mousiki/` | `src/backend/cache_management/cache_manager.cpp` | Yes | Auto-appended to `local_music_paths` by `App::App()`. |
 | `$HOME/.cache/mousiki/logs/console.log` | `src/common/logging/console_log.cpp` | Yes | Truncated (`std::ios::trunc`) on each startup. |

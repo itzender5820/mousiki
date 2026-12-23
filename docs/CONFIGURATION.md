@@ -2,19 +2,23 @@
 
 ## 1. Config File Location & Format
 
-- **Active file:** `$HOME/.config/mousiki/config.txt`
-- **Legacy migration fallback:** `$HOME/.config/mousiki/settings.txt` (read only when `config.txt` does not exist)
-- **Write behavior (`KI-07`):** `App::run()` unconditionally calls `save_settings(settings_)` on exit, rewriting `config.txt` in canonical `key=value` format.
+- **Active file:** `$HOME/.config/mousiki/config.toml` (TOML, parsed by `src/common/tiny_toml.h`)
+- **Legacy migration fallbacks:** `$HOME/.config/mousiki/config.txt`, then `$HOME/.config/mousiki/settings.txt` (read only when `config.toml` does not exist)
+- **Write behavior (`KI-07`):** `App::run()` unconditionally calls `save_settings(settings_)` on exit, atomically rewriting `config.toml` in canonical TOML format via `.tmp` + `rename`.
+- **Template:** `config.example.toml` is copied to `$HOME/.config/mousiki/config.toml` by `setup.sh` on fresh installs.
 
-> **`config.txt` vs `config.example.toml` (`KI-02`):** The repository root includes `config.example.toml` as a draft schema for a future TOML config loader. **The current binary parses `config.txt` only.**
+### TOML Schema (`config.example.toml`)
+- Tables: `[colors.frame]`, `[colors.list]`, `[colors.queue]`, `[colors.lyrics]`, `[element.ui]`, `[ui.borders]`, `[animation]`, `[logging]`, `[autosave]`, `[paths]`, `[hotkeys]`, `[font.en]` (and additional `[font.*]` tables in file order), and optional `[about]`.
+- Comments start with `#` (outside quotes).
+- Colors accept integers `1`–`255`; `-1`, `0`, or `""` means terminal default / inherit.
+- `paths.local_music` is an array of strings; leading `~` expands to `$HOME`.
+- `[hotkeys]` uses snake_case names (`setting`, `volume_up`, `volume_down`, etc.) mapped internally to `HKey*` actions.
 
-### Accepted Line Syntaxes (`src/common/settings.cpp`)
+### Legacy `config.txt` Syntaxes (Migration Only)
 - Comments start with `#`.
-- `key=value` or `key="value";` (optional trailing `;` and quotes stripped by `unquote()`).
-- `key : value` (legacy element-toggle style).
-- `key == value` (legacy color/hotkey style).
+- `key=value`, `key="value";`, `key : value`, or `key == value`.
 - Booleans accept `true`, `yes`, or `1` (case-insensitive); anything else is `false`.
-- Colors accept decimal ANSI 256-color indices (`"1"`–`"255"`); `"0"` or empty means inherit/no color. Legacy names (`black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `gray`, `grey`) are migrated by `normalize_color_value()`.
+- Colors accept decimal ANSI 256-color indices (`"1"`–`"255"`) or legacy names (`black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `gray`, `grey`).
 
 ---
 

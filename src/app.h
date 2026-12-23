@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -42,6 +43,7 @@ struct QueueItem {
 class App {
 public:
     App();
+    ~App();
     int run();
 
 private:
@@ -185,7 +187,7 @@ private:
     void launch_clip_handoff_async(const QuickstartClip& clip);
     void poll_clip_handoff();
     void cancel_clip_handoff();
-    void handle_missing_handoff_track(const std::string& title);
+    void handle_missing_handoff_track(const std::string& title, bool after_clip = true);
     double current_elapsed_sec() const;
 
     // --- queue ---
@@ -400,10 +402,38 @@ private:
     std::atomic<bool> load_in_progress_{false};
     std::atomic<int> load_stage_{0};
     std::chrono::steady_clock::time_point load_started_at_;
+    std::atomic<bool> shutting_down_{false};
+
+    // Serialized joinable audio-device worker (no detached device threads).
+    struct DevicePlayRequest {
+        std::shared_ptr<StreamingPcm> pcm;
+        int vol = 70;
+        int gen = 0;
+        double start_sec = 0.0;
+        bool start_paused = false;
+    };
     std::thread device_thread_;
-    std::mutex device_mutex_;
-    std::atomic<int> device_gen_{0}; // incremented each launch; stale threads abort when their gen != current
+    std::mutex device_mutex_;     // guards player_ play/stop lifecycle
+    std::mutex device_req_mutex_; // guards device_pending_req_/device_has_pending_/device_worker_stop_
+    std::condition_variable device_cv_;
+    bool device_worker_stop_ = false;
+    bool device_has_pending_ = false;
+    DevicePlayRequest device_pending_req_;
+    std::atomic<int> device_gen_{0}; // incremented each launch; stale requests are skipped
+    void device_worker_loop();
+    void stop_device_worker();
     void launch_device_play_async(bool start_paused = false);
+
+    // Tracked, cancellable decode worker (terminates/reaps fallback ffmpeg on cancel/exit).
+    std::mutex decode_lifecycle_mutex_;
+    std::mutex decode_ctrl_mutex_;
+    std::thread decode_thread_;
+    std::shared_ptr<DecodeControl> decode_control_;
+    void start_decode_async(fs::path decode_path, std::shared_ptr<StreamingPcm> pcm,
+                            bool waveform_smooth, int my_wf_epoch, size_t est_frames,
+                            int handoff_gen_match = -1);
+    void request_decode_cancel();
+    void stop_decode_thread();
 
     PendingLoad pending_load_;
     void launch_load_async(fs::path local_path, std::string title, std::string artist,

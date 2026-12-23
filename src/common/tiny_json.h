@@ -11,6 +11,8 @@
 // half-written snapshot.json should never crash the app, it should just
 // fail to restore.
 #include <cctype>
+#include <climits>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <string>
@@ -79,8 +81,15 @@ inline void dump(const Value& v, std::string& out, int indent) {
         case Type::Bool: out += v.b ? "true" : "false"; break;
         case Type::Number: {
             // Integral values print without a trailing ".0" so ints round-trip cleanly.
-            if (v.num == static_cast<long long>(v.num)) out += std::to_string(static_cast<long long>(v.num));
-            else out += std::to_string(v.num);
+            // Guard non-finite and out-of-range doubles ([-2^63, 2^63) are exact in IEEE 754).
+            if (!std::isfinite(v.num)) {
+                out += "null";
+            } else if (v.num >= -9223372036854775808.0 && v.num < 9223372036854775808.0 &&
+                       std::trunc(v.num) == v.num) {
+                out += std::to_string(static_cast<long long>(v.num));
+            } else {
+                out += std::to_string(v.num);
+            }
             break;
         }
         case Type::String: out += "\""; out += escape(v.str); out += "\""; break;
@@ -134,9 +143,24 @@ public:
     }
 
 private:
+    static constexpr int kMaxDepth = 128;
     const std::string& s_;
     size_t i_ = 0;
-    bool ok_ = true;
+    int depth_ = 0;
+
+    struct DepthGuard {
+        int& depth;
+        bool ok = false;
+        explicit DepthGuard(int& d) : depth(d) {
+            if (depth < kMaxDepth) {
+                ++depth;
+                ok = true;
+            }
+        }
+        ~DepthGuard() {
+            if (ok) --depth;
+        }
+    };
 
     void skip_ws() { while (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\t' || s_[i_] == '\n' || s_[i_] == '\r')) ++i_; }
     char peek() const { return i_ < s_.size() ? s_[i_] : '\0'; }
@@ -153,6 +177,8 @@ private:
     }
 
     bool parse_object(Value& out) {
+        DepthGuard dg(depth_);
+        if (!dg.ok) return false;
         out = Value::make_obj();
         ++i_; // '{'
         skip_ws();
@@ -176,6 +202,8 @@ private:
     }
 
     bool parse_array(Value& out) {
+        DepthGuard dg(depth_);
+        if (!dg.ok) return false;
         out = Value::make_arr();
         ++i_; // '['
         skip_ws();

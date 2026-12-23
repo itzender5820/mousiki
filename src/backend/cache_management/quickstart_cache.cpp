@@ -1,5 +1,7 @@
 #include "quickstart_cache.h"
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -102,6 +104,55 @@ std::string unescape_field(const std::string& s) {
     return out;
 }
 
+bool parse_strict_nonneg_double(const std::string& s, double& out) {
+    if (s.empty() || std::isspace(static_cast<unsigned char>(s[0])) || s[0] == '-' || s[0] == '+') {
+        return false;
+    }
+    try {
+        size_t consumed = 0;
+        double v = std::stod(s, &consumed);
+        if (consumed != s.size() || !std::isfinite(v) || v < 0.0) return false;
+        out = v;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_strict_u64(const std::string& s, uint64_t& out) {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (!std::isdigit(c)) return false;
+    }
+    try {
+        size_t consumed = 0;
+        unsigned long long v = std::stoull(s, &consumed);
+        if (consumed != s.size()) return false;
+        out = static_cast<uint64_t>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_strict_i64(const std::string& s, int64_t& out) {
+    if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) return false;
+    size_t idx = (s[0] == '-' || s[0] == '+') ? 1 : 0;
+    if (idx == s.size()) return false;
+    for (size_t i = idx; i < s.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+    }
+    try {
+        size_t consumed = 0;
+        long long v = std::stoll(s, &consumed);
+        if (consumed != s.size()) return false;
+        out = static_cast<int64_t>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 std::vector<std::string> split_tabs(const std::string& line) {
     std::vector<std::string> fields;
     size_t start = 0;
@@ -184,11 +235,9 @@ bool load_quickstart_cache(std::vector<QuickstartEntry>& out) {
             continue;
         }
 
-        try {
-            e.duration_sec = std::stod(fields[4]);
-            e.file_size = static_cast<uint64_t>(std::stoull(fields[5]));
-            e.mtime_sec = static_cast<int64_t>(std::stoll(fields[6]));
-        } catch (...) {
+        if (!parse_strict_nonneg_double(fields[4], e.duration_sec) ||
+            !parse_strict_u64(fields[5], e.file_size) ||
+            !parse_strict_i64(fields[6], e.mtime_sec)) {
             continue;
         }
 
@@ -262,7 +311,9 @@ fs::path quickstart_clip_path() {
 }
 
 bool save_quickstart_clip(const QuickstartClip& clip) {
-    if (clip.samples.empty() || clip.sample_rate <= 0) {
+    if (clip.samples.empty() || clip.sample_rate <= 0 || clip.sample_rate > 192000 ||
+        !std::isfinite(clip.start_sec) || clip.start_sec < 0.0 ||
+        clip.samples.size() > kMaxClipSamples) {
         return false;
     }
     fs::path p = quickstart_clip_path();
@@ -338,10 +389,14 @@ bool load_quickstart_clip(QuickstartClip& out) {
     if (!read_pod(in, sr) || sr == 0 || sr > 192000) {
         return false;
     }
-    if (!read_pod(in, out.start_sec) || out.start_sec < 0.0) {
+    if (!read_pod(in, out.start_sec) || !std::isfinite(out.start_sec) || out.start_sec < 0.0) {
         return false;
     }
     if (!read_pod(in, out.total_sec)) {
+        return false;
+    }
+    const double total_sec_d = static_cast<double>(out.total_sec);
+    if (!std::isfinite(total_sec_d) || (total_sec_d > 0.0 && out.start_sec > total_sec_d)) {
         return false;
     }
     if (!read_pod(in, is_local)) {

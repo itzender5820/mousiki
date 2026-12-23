@@ -6,10 +6,8 @@ Verified against the current codebase (`src/`, `CMakeLists.txt`, `setup.sh`). It
 
 | ID | Area | Issue | Source Reference |
 | --- | --- | --- | --- |
-| KI-02 | Config format | Runtime loads and saves `$HOME/.config/mousiki/config.txt` (`key=value` / `:` / `==`). `config.example.toml` is a planned TOML template and is not yet parsed. | `src/common/settings.cpp`, `config.example.toml` |
-| KI-03 | Installer | `setup.sh` attempts `cp config.txt "$CONFIG_DIR/config.txt"` when no user config exists, but `config.txt` is not present in the repository root. | `setup.sh` |
 | KI-04 | Library scan | `LocalSource::is_audio_file()` compares raw extension strings against lowercase literals only (`.MP3`, `.FLAC`, etc. are skipped). | `src/backend/online_music/local_source.cpp` |
-| KI-07 | Config persistence | `App::run()` unconditionally calls `save_settings(settings_)` on exit, rewriting `config.txt` in canonical format and stripping custom comments or formatting. Exiting Settings with `Esc`/`q` also leaves in-memory edits active for the rest of the session and persists them on quit. | `src/app.cpp`, `src/common/settings.cpp` |
+| KI-07 | Config persistence | `App::run()` unconditionally calls `save_settings(settings_)` on exit, rewriting `config.toml` in canonical format and stripping custom comments or formatting. Exiting Settings with `Esc`/`q` also leaves in-memory edits active for the rest of the session and persists them on quit. | `src/app.cpp`, `src/common/settings.cpp` |
 | KI-08 | Search / Settings | `HKey*` default values in `settings.cpp` diverge from `config.example.toml` (e.g., volume is `1`/`2` in code vs `+`/`-` in TOML example). | `src/common/settings.cpp`, `config.example.toml` |
 | KI-09 | `lyrics_pot` | `submodules/lyrics_pot/` is staged in-tree but not added to `CMakeLists.txt` or called by `src/backend/lyrics/lyrics_fetcher.cpp`. | `CMakeLists.txt`, `submodules/lyrics_pot/` |
 

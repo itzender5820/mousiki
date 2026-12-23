@@ -5,8 +5,10 @@
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstring>
 #include <fcntl.h>
+#include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -14,6 +16,25 @@
 extern char** environ;
 
 namespace muisc {
+
+namespace {
+
+constexpr int kMaxWaveformResolution = 1 << 20; // 1M bins ceiling
+constexpr int kMaxWaveformWidth = 1 << 16;      // 64K columns ceiling
+
+float sanitize_sample(float x) {
+    return std::isfinite(x) ? x : 0.0f;
+}
+
+} // namespace
+
+void DecodeControl::request_cancel() {
+    cancel.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(pid_mutex);
+    if (active_pid > 0) {
+        ::kill(active_pid, SIGTERM);
+    }
+}
 
 BrailleColumn WaveformQuantizer::get_column(int level) {
     switch (level) {
@@ -55,11 +76,13 @@ static std::vector<float> finalize_envelope(const std::vector<float>& raw_rms, b
 
     float global_max = 0.0001f;
     for (float v : *source) {
-        if (v > global_max) global_max = v;
+        if (std::isfinite(v) && v > global_max) global_max = v;
     }
 
     for (int i = 0; i < resolution; ++i) {
-        float normalized = (*source)[i] / global_max;
+        float val = (*source)[i];
+        float normalized = std::isfinite(val) ? (val / global_max) : 0.0f;
+        normalized = std::clamp(normalized, 0.0f, 1.0f);
         high_res[i] = std::clamp(std::pow(normalized, 2.5f), 0.0f, 1.0f);
     }
 
@@ -68,13 +91,15 @@ static std::vector<float> finalize_envelope(const std::vector<float>& raw_rms, b
 
 std::vector<float> WaveformQuantizer::generate_high_res_envelope(const std::vector<float>& pcm_data,
                                                                    int resolution, bool smooth) {
-    std::vector<float> high_res(resolution, 0.0f);
-    if (pcm_data.empty() || resolution <= 0) return high_res;
+    if (resolution <= 0) return {};
+    resolution = std::min(resolution, kMaxWaveformResolution);
+    std::vector<float> high_res(static_cast<size_t>(resolution), 0.0f);
+    if (pcm_data.empty()) return high_res;
 
     size_t chunk_size = pcm_data.size() / static_cast<size_t>(resolution);
     if (chunk_size == 0) chunk_size = 1;
 
-    std::vector<float> raw_rms(resolution, 0.0f);
+    std::vector<float> raw_rms(static_cast<size_t>(resolution), 0.0f);
     for (int i = 0; i < resolution; ++i) {
         float sum_sq = 0.0f;
         size_t start = static_cast<size_t>(i) * chunk_size;
@@ -82,9 +107,11 @@ std::vector<float> WaveformQuantizer::generate_high_res_envelope(const std::vect
         size_t count = end - start;
         if (count > 0) {
             for (size_t j = start; j < end; ++j) {
-                sum_sq += pcm_data[j] * pcm_data[j];
+                float s = sanitize_sample(pcm_data[j]);
+                sum_sq += s * s;
             }
-            raw_rms[i] = std::sqrt(sum_sq / static_cast<float>(count));
+            float rms = std::sqrt(sum_sq / static_cast<float>(count));
+            raw_rms[i] = std::isfinite(rms) ? rms : 0.0f;
         }
     }
 
@@ -124,6 +151,8 @@ void WaveformQuantizer::step_progressive_levels(std::vector<int>& display_levels
         }
     }
 
+    if (!std::isfinite(front)) front = 0.0f;
+    if (!std::isfinite(front_step)) front_step = 0.0f;
     const int max_unlock = std::clamp(unlocked_cols, 0, n);
     if (front < static_cast<float>(max_unlock)) {
         front = std::min(static_cast<float>(max_unlock), front + std::max(0.0f, front_step));
@@ -147,13 +176,13 @@ void WaveformQuantizer::step_progressive_levels(std::vector<int>& display_levels
 
 StreamingWaveformBuilder::StreamingWaveformBuilder(int resolution, size_t estimated_total_frames,
                                                    bool smooth)
-    : resolution_(resolution),
+    : resolution_(std::min(resolution, kMaxWaveformResolution)),
       smooth_(smooth),
-      enabled_(resolution > 0 && estimated_total_frames > 0),
+      enabled_(resolution_ > 0 && estimated_total_frames > 0),
       est_total_frames_(estimated_total_frames) {
     if (enabled_) {
         chunk_size_ = std::max<size_t>(1, est_total_frames_ / static_cast<size_t>(resolution_));
-        raw_rms_.assign(resolution_, 0.0f);
+        raw_rms_.assign(static_cast<size_t>(resolution_), 0.0f);
     }
 }
 
@@ -162,12 +191,14 @@ bool StreamingWaveformBuilder::push_samples(const float* samples, size_t count,
     if (!enabled_ || !samples || count == 0) return false;
 
     for (size_t i = 0; i < count; ++i) {
-        float x = samples[i];
+        float x = sanitize_sample(samples[i]);
         cur_sum_sq_ += x * x;
+        if (!std::isfinite(cur_sum_sq_)) cur_sum_sq_ = 0.0f;
         ++cur_count_;
         ++frames_seen_;
         if (cur_count_ >= chunk_size_ && cur_bin_ + 1 < resolution_) {
-            raw_rms_[cur_bin_] = std::sqrt(cur_sum_sq_ / static_cast<float>(cur_count_));
+            float rms = std::sqrt(cur_sum_sq_ / static_cast<float>(cur_count_));
+            raw_rms_[cur_bin_] = std::isfinite(rms) ? rms : 0.0f;
             ++cur_bin_;
             cur_sum_sq_ = 0.0f;
             cur_count_ = 0;
@@ -202,8 +233,10 @@ float StreamingWaveformBuilder::decoded_fraction() const {
 }
 
 std::vector<int> WaveformQuantizer::resample_for_ui(const std::vector<float>& high_res_model, int terminal_width) {
-    std::vector<int> ui_waveform(std::max(0, terminal_width), 0);
-    if (terminal_width <= 0 || high_res_model.empty()) return ui_waveform;
+    if (terminal_width <= 0) return {};
+    terminal_width = std::min(terminal_width, kMaxWaveformWidth);
+    std::vector<int> ui_waveform(static_cast<size_t>(terminal_width), 0);
+    if (high_res_model.empty()) return ui_waveform;
 
     float ratio = static_cast<float>(high_res_model.size()) / static_cast<float>(terminal_width);
 
@@ -223,8 +256,10 @@ std::vector<int> WaveformQuantizer::resample_for_ui(const std::vector<float>& hi
         // width happened to be current at load time.
         float local_peak = 0.0f;
         for (int j = start_idx; j < end_idx; ++j) {
-            if (high_res_model[j] > local_peak) local_peak = high_res_model[j];
+            float v = high_res_model[j];
+            if (std::isfinite(v) && v > local_peak) local_peak = v;
         }
+        local_peak = std::clamp(local_peak, 0.0f, 1.0f);
 
         if (local_peak < 0.08f) local_peak = 0.0f;
         ui_waveform[i] = static_cast<int>(std::round(local_peak * 5.0f));
@@ -242,7 +277,9 @@ std::vector<int> WaveformQuantizer::resample_for_ui(const std::vector<float>& hi
 // lets it start producing frames almost immediately with no process-spawn
 // overhead at all.
 static bool stream_decode_miniaudio(const fs::path& file_path, StreamingPcm& pcm,
-                                     const std::function<void(const float*, size_t)>& on_chunk) {
+                                     const std::function<void(const float*, size_t)>& on_chunk,
+                                     DecodeControl* control) {
+    if (control && control->is_cancelled()) return true;
     ma_decoder decoder;
     ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 1, 44100);
     if (ma_decoder_init_file(file_path.string().c_str(), &config, &decoder) != MA_SUCCESS) {
@@ -252,6 +289,7 @@ static bool stream_decode_miniaudio(const fs::path& file_path, StreamingPcm& pcm
     float buf[4096];
     ma_uint64 frames_read = 0;
     for (;;) {
+        if (control && control->is_cancelled()) break;
         ma_result result = ma_decoder_read_pcm_frames(&decoder, buf, 4096, &frames_read);
         if (frames_read > 0) {
             pcm.append(buf, static_cast<size_t>(frames_read));
@@ -263,20 +301,67 @@ static bool stream_decode_miniaudio(const fs::path& file_path, StreamingPcm& pcm
     return true;
 }
 
+static int wait_and_reap_child(pid_t pid, bool cancelled, DecodeControl* control) {
+    int status = 0;
+    if (cancelled) {
+        if (control) {
+            std::lock_guard<std::mutex> lk(control->pid_mutex);
+            if (control->active_pid == pid) ::kill(pid, SIGTERM);
+        } else {
+            ::kill(pid, SIGTERM);
+        }
+        bool reaped = false;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            pid_t wrc = waitpid(pid, &status, WNOHANG);
+            if (wrc == pid || (wrc < 0 && errno != EINTR)) {
+                reaped = true;
+                break;
+            }
+            usleep(10000);
+        }
+        if (!reaped) {
+            if (control) {
+                std::lock_guard<std::mutex> lk(control->pid_mutex);
+                if (control->active_pid == pid) ::kill(pid, SIGKILL);
+            } else {
+                ::kill(pid, SIGKILL);
+            }
+        }
+        if (control) {
+            std::lock_guard<std::mutex> lk(control->pid_mutex);
+            if (control->active_pid == pid) control->active_pid = -1;
+        }
+        if (!reaped) {
+            pid_t wrc;
+            do {
+                wrc = waitpid(pid, &status, 0);
+            } while (wrc < 0 && errno == EINTR);
+            return (wrc == pid) ? status : -1;
+        }
+        return status;
+    }
+
+    if (control) {
+        std::lock_guard<std::mutex> lk(control->pid_mutex);
+        if (control->active_pid == pid) control->active_pid = -1;
+    }
+    pid_t wrc;
+    do {
+        wrc = waitpid(pid, &status, 0);
+    } while (wrc < 0 && errno == EINTR);
+    return (wrc == pid) ? status : -1;
+}
+
 // Fallback for formats miniaudio's built-in decoders don't cover — Opus
 // (yt-dlp's cache format) being the main one this project actually needs.
-// Was hardcoding "/bin/sh" here, which doesn't exist on Termux (its whole
-// filesystem lives under its own prefix, not the standard FHS layout) —
-// posix_spawn would just fail outright with no diagnostic the user could
-// see, meaning decode silently never happened. posix_spawnp with a bare
-// "sh" resolves through PATH instead, which finds Termux's shell
-// wherever it actually lives.
 static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPcm& pcm,
-                                           const std::function<void(const float*, size_t)>& on_chunk) {
-    // -nostdin: tells ffmpeg outright not to expect interactive
-    // keyboard input. Belt-and-suspenders -- the real fix is the stdin
-    // redirect below, which means ffmpeg never even sees our terminal's
-    // fd, but this makes the intent explicit and costs nothing.
+                                           const std::function<void(const float*, size_t)>& on_chunk,
+                                           DecodeControl* control) {
+    if (control && control->is_cancelled()) {
+        pcm.decode_done.store(true);
+        return;
+    }
+
     std::string cmd = "ffmpeg -nostdin -v error -i " + shell_quote(file_path.string())
                      + " -f f32le -ac 1 -ar 44100 -";
 
@@ -289,13 +374,6 @@ static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPc
 
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
-    // See process_util.cpp's run_capture() for the full explanation --
-    // this was the actual freeze bug: ffmpeg inheriting the terminal's
-    // raw-mode stdin and, on exit, leaving it back in canonical mode,
-    // turning our non-blocking key read into a blocking one. This path
-    // in particular is hit on essentially every YouTube-sourced Opus
-    // track, since the primary in-process decoder can't handle Opus and
-    // always falls back to here.
     posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     posix_spawn_file_actions_addclose(&actions, out_pipe[0]);
     posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
@@ -315,37 +393,49 @@ static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPc
         return;
     }
 
-    // BUG FIX #3: the old design used std::vector<char> leftover with
-    // erase(begin, begin+n) — an O(N) shift called once per read()
-    // chunk across the whole decode. Replaced with a tiny fixed carry
-    // buffer: at most sizeof(float)-1 = 3 bytes can ever be left over
-    // between chunks, so we never need more than 3 bytes of carry state.
+    bool cancelled = false;
+    if (control) {
+        std::lock_guard<std::mutex> lk(control->pid_mutex);
+        if (control->is_cancelled()) {
+            cancelled = true;
+            ::kill(pid, SIGTERM);
+        }
+        control->active_pid = pid;
+    }
+
     char carry[sizeof(float) - 1];
     size_t carry_len = 0;
     std::array<char, 65536> buf{};
-    for (;;) {
+    while (!cancelled) {
+        if (control && control->is_cancelled()) {
+            cancelled = true;
+            break;
+        }
+        struct pollfd pfd{};
+        pfd.fd = out_pipe[0];
+        pfd.events = POLLIN;
+        int prc = poll(&pfd, 1, 50);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (prc == 0) continue;
+
         ssize_t n = read(out_pipe[0], buf.data(), buf.size());
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (n == 0) break;
-        // Prepend any bytes left from the previous read.
         size_t total = carry_len + static_cast<size_t>(n);
         size_t whole_floats = total / sizeof(float);
         size_t whole_bytes  = whole_floats * sizeof(float);
 
         if (whole_floats > 0) {
-            // The first `carry_len` bytes come from the carry buffer;
-            // the remainder from the current read.  We assemble only as
-            // many complete floats as we need, never allocating a
-            // temporary vector for the whole chunk.
             std::vector<float> chunk(whole_floats);
             size_t out_byte = 0;
-            // Copy carry bytes first.
             for (size_t i = 0; i < carry_len && out_byte < whole_bytes; ++i, ++out_byte)
                 reinterpret_cast<char*>(chunk.data())[out_byte] = carry[i];
-            // Then copy from the current read buffer.
             size_t from_buf = whole_bytes - carry_len;
             std::memcpy(reinterpret_cast<char*>(chunk.data()) + carry_len,
                         buf.data(), from_buf);
@@ -353,38 +443,36 @@ static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPc
             pcm.append(chunk.data(), chunk.size());
             if (on_chunk) on_chunk(chunk.data(), chunk.size());
 
-            // Save the remaining 0-3 bytes as new carry.
             size_t leftover_start = from_buf;
             carry_len = static_cast<size_t>(n) - from_buf;
             for (size_t i = 0; i < carry_len; ++i)
                 carry[i] = buf[leftover_start + i];
         } else {
-            // Less than one float across carry+buf combined — absorb into carry.
             for (size_t i = 0; i < static_cast<size_t>(n) && carry_len < sizeof(carry); ++i)
                 carry[carry_len++] = buf[i];
         }
     }
     close(out_pipe[0]);
 
-    int status = 0;
-    pid_t wrc;
-    do {
-        wrc = waitpid(pid, &status, 0);
-    } while (wrc < 0 && errno == EINTR);
-    if (!(wrc == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) && pcm.available.load() == 0) {
+    int status = wait_and_reap_child(pid, cancelled, control);
+    if (!cancelled && !(status >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) &&
+        pcm.available.load() == 0) {
         pcm.decode_failed.store(true);
     }
     pcm.decode_done.store(true);
 }
 
 void stream_decode_ffmpeg(const fs::path& file_path, StreamingPcm& pcm,
-                           const std::function<void(const float*, size_t)>& on_chunk) {
-    if (stream_decode_miniaudio(file_path, pcm, on_chunk)) {
+                           const std::function<void(const float*, size_t)>& on_chunk,
+                           DecodeControl* control) {
+    if (stream_decode_miniaudio(file_path, pcm, on_chunk, control)) {
         pcm.decode_done.store(true);
-        if (pcm.available.load() == 0) pcm.decode_failed.store(true);
+        if (pcm.available.load() == 0 && !(control && control->is_cancelled())) {
+            pcm.decode_failed.store(true);
+        }
         return;
     }
-    stream_decode_ffmpeg_fallback(file_path, pcm, on_chunk);
+    stream_decode_ffmpeg_fallback(file_path, pcm, on_chunk, control);
 }
 
 } // namespace muisc

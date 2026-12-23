@@ -74,7 +74,7 @@ std::vector<RenderPiece> build_line_pieces(const LyricLine& line, const Settings
         for (size_t i = 0; i < line.words.size(); ++i) {
             const auto& w = line.words[i];
             RenderPiece p;
-            p.text = apply_font_map(w.text, settings.font_map);
+            p.text = remap_glyphs(w.text, settings);
             p.start_time = w.start_time;
             p.end_time = w.end_time;
             p.has_end = w.has_end && w.end_time > w.start_time;
@@ -88,7 +88,7 @@ std::vector<RenderPiece> build_line_pieces(const LyricLine& line, const Settings
         std::string w;
         while (iss >> w) {
             RenderPiece p;
-            p.text = apply_font_map(w, settings.font_map);
+            p.text = remap_glyphs(w, settings);
             p.start_time = line.start_time;
             p.end_time = line.end_time;
             p.has_end = line.has_end && line.end_time > line.start_time;
@@ -214,9 +214,18 @@ std::vector<std::string> render_lyric_line_wrapped(const LyricLine& line,
     }
 
     const char* kUnderline = "\x1b[4m";
-    std::string word_ansi = ansi_for(settings.active_word_color) + bg_ansi_for(settings.active_word_bg_color);
-    std::string active_line_ansi = ansi_for(settings.active_line_color) + bg_ansi_for(settings.active_line_bg_color);
-    std::string inactive_ansi = ansi_for(settings.inactive_line_color) + bg_ansi_for(settings.inactive_line_bg_color);
+    const std::string& eff_word_fg = !settings.lyr_active_word_color.empty()
+                                         ? settings.lyr_active_word_color
+                                         : settings.active_word_color;
+    const std::string& eff_active_fg = !settings.lyr_active_line_color.empty()
+                                           ? settings.lyr_active_line_color
+                                           : settings.active_line_color;
+    const std::string& eff_inactive_fg = !settings.lyr_inactive_color.empty()
+                                             ? settings.lyr_inactive_color
+                                             : settings.inactive_line_color;
+    std::string word_ansi = ansi_for(eff_word_fg) + bg_ansi_for(settings.active_word_bg_color);
+    std::string active_line_ansi = ansi_for(eff_active_fg) + bg_ansi_for(settings.active_line_bg_color);
+    std::string inactive_ansi = ansi_for(eff_inactive_fg) + bg_ansi_for(settings.inactive_line_bg_color);
     bool progressive = is_active && (settings.lyrics_animation == 1 || settings.lyrics_animation == 2);
 
     std::vector<std::string> out;
@@ -281,9 +290,12 @@ std::string render_active_word_row(const LyricLine& line,
         word.clear();
         for (size_t i = g_start; i <= g_end; ++i) word += line.words[i].text;
     }
-    word = truncate_str(apply_font_map(word, settings.font_map), width);
+    word = truncate_str(remap_glyphs(word, settings), width);
     int align = line_alignment_for(line, has_multi_agent, settings);
-    std::string colored = ansi_for(settings.active_word_color) +
+    const std::string& eff_word_fg = !settings.lyr_active_word_color.empty()
+                                         ? settings.lyr_active_word_color
+                                         : settings.active_word_color;
+    std::string colored = ansi_for(eff_word_fg) +
                           bg_ansi_for(settings.active_word_bg_color) + word + "\x1b[0m";
     return align_padded_ansi(colored, display_width(word), width, align);
 }

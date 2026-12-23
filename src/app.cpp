@@ -248,6 +248,24 @@ bool path_has_dir_prefix(const std::string& full_canon, const std::string& dir_c
 
 } // namespace
 
+App::~App() {
+    shutting_down_.store(true, std::memory_order_release);
+    startup_stop_.store(true, std::memory_order_relaxed);
+    ++handoff_gen_;
+    request_decode_cancel();
+    if (startup_scan_thread_.joinable()) startup_scan_thread_.join();
+    if (handoff_thread_.joinable()) handoff_thread_.join();
+    if (load_thread_.joinable()) load_thread_.join();
+    stop_decode_thread();
+    stop_device_worker();
+    {
+        std::lock_guard<std::mutex> lk(device_mutex_);
+        player_.stop();
+    }
+    if (search_thread_.joinable()) search_thread_.join();
+    if (bulk_add_thread_.joinable()) bulk_add_thread_.join();
+}
+
 App::App() {
     settings_ = load_settings();
 
@@ -557,7 +575,11 @@ void App::save_resume_clip() {
     }
 
     const int sr = current_pcm_->sample_rate > 0 ? current_pcm_->sample_rate : 44100;
-    const double elapsed_in_pcm = std::max(0.0, player_.poll_elapsed());
+    double elapsed_in_pcm = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(device_mutex_);
+        elapsed_in_pcm = std::max(0.0, player_.poll_elapsed());
+    }
     const size_t start_frame = static_cast<size_t>(elapsed_in_pcm * sr);
     const size_t avail = current_pcm_->available.load(std::memory_order_acquire);
     if (start_frame >= avail) {
@@ -640,7 +662,8 @@ void App::start_from_quickstart_clip(const QuickstartClip& clip) {
 }
 
 void App::launch_clip_handoff_async(const QuickstartClip& clip) {
-    if (handoff_thread_.joinable()) handoff_thread_.detach();
+    if (handoff_thread_.joinable()) handoff_thread_.join();
+    if (shutting_down_.load(std::memory_order_acquire)) return;
     int my_gen = handoff_gen_.load();
     handoff_in_progress_ = true;
     handoff_load_ready_.store(false, std::memory_order_relaxed);
@@ -720,33 +743,27 @@ void App::launch_clip_handoff_async(const QuickstartClip& clip) {
         size_t est_frames = (pl.total_sec > 0)
                                 ? pl.total_sec * static_cast<size_t>(std::max(1, pcm->sample_rate))
                                 : 0;
-        std::thread([this, decode_path, pcm, waveform_smooth, my_gen, my_wf_epoch, est_frames]() {
-            StreamingWaveformBuilder builder(4096, est_frames, waveform_smooth);
-            stream_decode_ffmpeg(decode_path, *pcm, [&](const float* samples, size_t count) {
-                if (my_gen != handoff_gen_.load() || my_wf_epoch != waveform_epoch_.load()) return;
-                if (builder.push_samples(samples, count)) {
-                    publish_waveform_update(pcm, my_wf_epoch, builder.build_envelope(),
-                                            builder.decoded_fraction());
-                }
-            });
-            if (!pcm->decode_failed.load() && my_gen == handoff_gen_.load()) {
-                auto envelope =
-                    WaveformQuantizer::generate_high_res_envelope(pcm->data, 4096, waveform_smooth);
-                publish_waveform_update(pcm, my_wf_epoch, std::move(envelope), 1.0f);
-            }
-        }).detach();
+        if (!shutting_down_.load(std::memory_order_acquire) && my_gen == handoff_gen_.load()) {
+            start_decode_async(decode_path, pcm, waveform_smooth, my_wf_epoch, est_frames, my_gen);
+        }
     });
 }
 
-void App::handle_missing_handoff_track(const std::string& title) {
+void App::handle_missing_handoff_track(const std::string& title, bool after_clip) {
     const std::string label = title.empty() ? "track" : title;
-    const std::string msg = "MSK-PLY005: Couldn't find " + label +
-                            " to continue after cached intro; switching to the next track.";
+    const std::string context =
+        after_clip ? " to continue after cached intro" : " to resume previous session";
+    const std::string msg =
+        "MSK-PLY005: Couldn't find " + label + context + "; switching to the next track.";
     ConsoleLog::instance().log_basic(msg);
     status_line_ = msg;
 
     cancel_clip_handoff();
-    player_.stop();
+    stop_decode_thread();
+    {
+        std::lock_guard<std::mutex> lk(device_mutex_);
+        player_.stop();
+    }
     has_track_ = false;
     current_pcm_.reset();
     total_sec_ = 0;
@@ -1411,25 +1428,9 @@ void App::launch_load_async(fs::path local_path, std::string title, std::string 
         size_t est_frames = (pl.total_sec > 0)
                                 ? pl.total_sec * static_cast<size_t>(std::max(1, pcm->sample_rate))
                                 : 0;
-        std::thread([this, decode_path, pcm, waveform_smooth, my_wf_epoch, est_frames]() {
-            // Stream partial waveform bins to the UI as chunks decode so the
-            // progressive wave ramp begins immediately instead of waiting for
-            // full decode completion.
-            StreamingWaveformBuilder builder(4096, est_frames, waveform_smooth);
-            stream_decode_ffmpeg(decode_path, *pcm, [&](const float* samples, size_t count) {
-                if (my_wf_epoch != waveform_epoch_.load()) return;
-                if (builder.push_samples(samples, count)) {
-                    publish_waveform_update(pcm, my_wf_epoch, builder.build_envelope(),
-                                            builder.decoded_fraction());
-                }
-            });
-
-            if (!pcm->decode_failed.load() && my_wf_epoch == waveform_epoch_.load()) {
-                auto envelope =
-                    WaveformQuantizer::generate_high_res_envelope(pcm->data, 4096, waveform_smooth);
-                publish_waveform_update(pcm, my_wf_epoch, std::move(envelope), 1.0f);
-            }
-        }).detach();
+        if (!shutting_down_.load(std::memory_order_acquire)) {
+            start_decode_async(decode_path, pcm, waveform_smooth, my_wf_epoch, est_frames);
+        }
     });
 }
 
@@ -1511,39 +1512,116 @@ void App::poll_pending_load() {
     status_line_.clear();
 }
 
+void App::request_decode_cancel() {
+    std::shared_ptr<DecodeControl> ctrl;
+    {
+        std::lock_guard<std::mutex> lk(decode_ctrl_mutex_);
+        ctrl = decode_control_;
+    }
+    if (ctrl) ctrl->request_cancel();
+}
+
+void App::stop_decode_thread() {
+    std::lock_guard<std::mutex> lk(decode_lifecycle_mutex_);
+    request_decode_cancel();
+    if (decode_thread_.joinable()) decode_thread_.join();
+    {
+        std::lock_guard<std::mutex> clk(decode_ctrl_mutex_);
+        decode_control_.reset();
+    }
+}
+
+void App::start_decode_async(fs::path decode_path, std::shared_ptr<StreamingPcm> pcm,
+                             bool waveform_smooth, int my_wf_epoch, size_t est_frames,
+                             int handoff_gen_match) {
+    std::lock_guard<std::mutex> lk(decode_lifecycle_mutex_);
+    request_decode_cancel();
+    if (decode_thread_.joinable()) decode_thread_.join();
+    if (shutting_down_.load(std::memory_order_acquire)) {
+        pcm->decode_done.store(true);
+        return;
+    }
+
+    auto ctrl = std::make_shared<DecodeControl>();
+    {
+        std::lock_guard<std::mutex> clk(decode_ctrl_mutex_);
+        decode_control_ = ctrl;
+    }
+    decode_thread_ = std::thread(
+        [this, decode_path = std::move(decode_path), pcm = std::move(pcm),
+         waveform_smooth, my_wf_epoch, est_frames, handoff_gen_match, ctrl]() {
+            StreamingWaveformBuilder builder(4096, est_frames, waveform_smooth);
+            stream_decode_ffmpeg(
+                decode_path, *pcm,
+                [&](const float* samples, size_t count) {
+                    if (ctrl->is_cancelled()) return;
+                    if (handoff_gen_match >= 0 && handoff_gen_match != handoff_gen_.load()) return;
+                    if (my_wf_epoch != waveform_epoch_.load()) return;
+                    if (builder.push_samples(samples, count)) {
+                        publish_waveform_update(pcm, my_wf_epoch, builder.build_envelope(),
+                                                builder.decoded_fraction());
+                    }
+                },
+                ctrl.get());
+
+            if (!ctrl->is_cancelled() && !pcm->decode_failed.load() &&
+                (handoff_gen_match < 0 || handoff_gen_match == handoff_gen_.load()) &&
+                my_wf_epoch == waveform_epoch_.load()) {
+                auto envelope = WaveformQuantizer::generate_high_res_envelope(
+                    pcm->data, 4096, waveform_smooth);
+                publish_waveform_update(pcm, my_wf_epoch, std::move(envelope), 1.0f);
+            }
+        });
+}
+
+void App::device_worker_loop() {
+    for (;;) {
+        DevicePlayRequest req;
+        {
+            std::unique_lock<std::mutex> lk(device_req_mutex_);
+            device_cv_.wait(lk, [this]() { return device_worker_stop_ || device_has_pending_; });
+            if (device_worker_stop_) return;
+            req = std::move(device_pending_req_);
+            device_has_pending_ = false;
+        }
+        std::lock_guard<std::mutex> dlk(device_mutex_);
+        if (shutting_down_.load(std::memory_order_acquire) || req.gen != device_gen_.load()) {
+            continue;
+        }
+        player_.play(std::move(req.pcm), req.start_sec, req.vol, &fft_, req.start_paused);
+    }
+}
+
+void App::stop_device_worker() {
+    {
+        std::lock_guard<std::mutex> lk(device_req_mutex_);
+        device_worker_stop_ = true;
+        device_has_pending_ = false;
+        device_pending_req_.pcm.reset();
+        ++device_gen_;
+    }
+    device_cv_.notify_all();
+    if (device_thread_.joinable()) device_thread_.join();
+}
+
 void App::launch_device_play_async(bool start_paused) {
-    // Never join here — that would risk blocking whichever thread calls
-    // this (poll_pending_load / advance_track, both on the main thread)
-    // on however long the OLD device op takes to finish. Detach it: the
-    // old attempt just finishes on its own (Player::play() stops the
-    // previous device as its first step anyway, so an old in-flight
-    // play() call safely becomes a no-op-ish teardown once it gets to
-    // run, even if a newer one has already taken over by then).
-    //
-    // BUG FIX #2: previously the detached old thread could call
-    // ma_device_start() on a device that the new thread had already torn
-    // down inside play() → stop() — undefined behaviour and the root
-    // cause of audio glitches on fast track-switching. The generation
-    // counter lets the old thread detect that it has been superseded and
-    // bail out before it ever touches the device.
-    if (device_thread_.joinable()) device_thread_.detach();
+    if (shutting_down_.load(std::memory_order_acquire)) return;
     int my_gen = ++device_gen_;
     auto pcm = current_pcm_;
     int vol = muted_ ? 0 : (player_.volume() > 0 ? player_.volume() : pre_mute_volume_);
-    // One-shot resume position from a restored snapshot -- consumed
-    // here exactly once, then zeroed so every subsequent track change
-    // (skip, search-and-play, queue advance, ...) starts at 0 like
-    // always. Reading+clearing it up front (still on the main thread,
-    // before the lambda captures it by value) avoids any race with a
-    // second restore attempt -- there isn't one, but this keeps that
-    // invariant obvious rather than implicit.
     double start_sec = resume_start_sec_;
     resume_start_sec_ = 0.0;
-    device_thread_ = std::thread([this, pcm, vol, my_gen, start_sec, start_paused]() {
-        std::lock_guard<std::mutex> lk(device_mutex_);
-        if (my_gen != device_gen_.load()) return; // superseded — a newer play request won
-        player_.play(pcm, start_sec, vol, &fft_, start_paused);
-    });
+
+    {
+        std::lock_guard<std::mutex> lk(device_req_mutex_);
+        if (device_worker_stop_) return;
+        if (!device_thread_.joinable()) {
+            device_thread_ = std::thread(&App::device_worker_loop, this);
+        }
+        device_pending_req_ = DevicePlayRequest{std::move(pcm), vol, my_gen, start_sec, start_paused};
+        device_has_pending_ = true;
+    }
+    device_cv_.notify_one();
 }
 
 void App::publish_waveform_update(const std::shared_ptr<StreamingPcm>& pcm, int epoch,
@@ -1932,17 +2010,22 @@ void App::restore_snapshot(const SnapshotData& snap, bool load_track) {
     }
     clamp_queue_selected();
 
+    bool missing_local_track = false;
+    std::string missing_local_title;
     if (load_track && snap.has_now_playing) {
         resume_start_sec_ = std::max(0.0, snap.position_sec);
         if (snap.now_playing.is_local) {
             fs::path p(snap.now_playing.path);
             std::error_code ec;
-            if (fs::exists(p, ec)) {
+            if (!p.empty() && fs::exists(p, ec) && fs::is_regular_file(p, ec)) {
                 LocalTrack t{p.stem().string(), p, snap.now_playing.artist};
                 start_local_track(t);
                 log_event("resuming: " + t.title);
             } else {
-                resume_start_sec_ = 0.0; // file's gone -- nothing to resume into
+                resume_start_sec_ = 0.0; // file's gone -- handle after cursor restore below
+                missing_local_track = true;
+                missing_local_title = !snap.now_playing.title.empty() ? snap.now_playing.title
+                                                                      : p.stem().string();
             }
         } else if (!snap.now_playing.video_id.empty()) {
             OnlineResult r{snap.now_playing.video_id, snap.now_playing.title, snap.now_playing.artist};
@@ -1965,6 +2048,10 @@ void App::restore_snapshot(const SnapshotData& snap, bool load_track) {
     if (snap.cursor_is_local && !local_view_.empty()) {
         selected_ = std::clamp(snap.cursor_index, 0, static_cast<int>(local_view_.size()) - 1);
         scroll_ = std::clamp(snap.cursor_scroll, 0, selected_);
+    }
+
+    if (missing_local_track) {
+        handle_missing_handoff_track(missing_local_title, /*after_clip=*/false);
     }
 }
 
@@ -2966,8 +3053,8 @@ std::vector<std::string> App::build_metadata_panel(int total_width) const {
         std::string k_col = settings_.meta_key_color.empty() ? ansi_for(settings_.list_color) : ansi_for(settings_.meta_key_color);
         std::string v_col = settings_.meta_val_color.empty() ? ansi_for(settings_.list_color) : ansi_for(settings_.meta_val_color);
         auto kv = [&](int row, const std::string& label, const std::string& value) {
-            std::string mapped_label = apply_font_map(label, settings_.font_map);
-            std::string mapped_val = apply_font_map(value, settings_.font_map);
+            std::string mapped_label = remap_glyphs(label, settings_);
+            std::string mapped_val = remap_glyphs(value, settings_);
             int avail_v = std::max(0, meta_w - 12);
             std::string l_pad = pad_right(mapped_label, 10);
             std::string v_tr = truncate_str(mapped_val, avail_v);
@@ -3365,9 +3452,9 @@ std::vector<std::string> App::build_list_panel(int total_width, int height) cons
                 const int uploader_w = (inner >= 50) ? 18 : std::max(8, inner / 3);
                 int div_cost = 2 * (sep_w + 1);
                 int title_w = std::max(5, inner - idx_w - div_cost - uploader_w);
-                std::string t_idx = apply_font_map(std::to_string(idx + 1), settings_.font_map);
-                std::string t_title = apply_font_map(r.title, settings_.font_map);
-                std::string t_uploader = apply_font_map(r.uploader, settings_.font_map);
+                std::string t_idx = remap_glyphs(std::to_string(idx + 1), settings_);
+                std::string t_title = remap_glyphs(r.title, settings_);
+                std::string t_uploader = remap_glyphs(r.uploader, settings_);
                 content = pad_right(t_idx, idx_w) + sep + " "
                         + pad_right(truncate_dots(t_title, title_w), title_w) + sep + " "
                         + pad_right(truncate_dots(t_uploader, uploader_w), uploader_w);
@@ -3384,7 +3471,7 @@ std::vector<std::string> App::build_list_panel(int total_width, int height) cons
                 const int div_w = display_width(div);
                 int name_w = std::max(5, inner - branch_w - col2_w - col3_w - pos_w - 3 * div_w);
 
-                std::string t_name = apply_font_map(e.name, settings_.font_map);
+                std::string t_name = remap_glyphs(e.name, settings_);
                 std::string col2, col3;
                 if (e.is_dir) {
                     col2 = std::to_string(e.song_count) + (e.song_count == 1 ? " song" : " songs");
@@ -3398,9 +3485,9 @@ std::vector<std::string> App::build_list_panel(int total_width, int height) cons
                     col3 = fmt_mmss(e.duration_sec);
                     is_playing_row = has_track_ && current_is_local_ && e.path == current_path_;
                 }
-                std::string t_col2 = apply_font_map(col2, settings_.font_map);
-                std::string t_col3 = apply_font_map(col3, settings_.font_map);
-                std::string t_pos = apply_font_map(format_two_digit_idx(idx + 1), settings_.font_map);
+                std::string t_col2 = remap_glyphs(col2, settings_);
+                std::string t_col3 = remap_glyphs(col3, settings_);
+                std::string t_pos = remap_glyphs(format_two_digit_idx(idx + 1), settings_);
                 content = branch
                         + pad_right(truncate_dots(t_name, name_w), name_w) + div
                         + pad_right(truncate_dots(t_col2, col2_w), col2_w) + div
@@ -3425,10 +3512,10 @@ std::vector<std::string> App::build_list_panel(int total_width, int height) cons
                         if (!it->second.artist.empty()) artist = it->second.artist;
                     }
                 }
-                std::string t_idx = apply_font_map(std::to_string(idx + 1), settings_.font_map);
-                std::string t_title = apply_font_map(t.title, settings_.font_map);
-                std::string t_artist = apply_font_map(artist, settings_.font_map);
-                std::string t_dur = apply_font_map(fmt_mmss(dur), settings_.font_map);
+                std::string t_idx = remap_glyphs(std::to_string(idx + 1), settings_);
+                std::string t_title = remap_glyphs(t.title, settings_);
+                std::string t_artist = remap_glyphs(artist, settings_);
+                std::string t_dur = remap_glyphs(fmt_mmss(dur), settings_);
                 content = pad_right(t_idx, idx_w) + div
                         + pad_right(truncate_dots(t_title, title_w), title_w) + div
                         + pad_right(truncate_dots(t_artist, artist_w), artist_w) + div
@@ -3442,7 +3529,10 @@ std::vector<std::string> App::build_list_panel(int total_width, int height) cons
             std::string cursor_ansi = ansi_for(settings_.list_cursor_color) + bg_ansi_for(settings_.list_cursor_bg_color);
             out.push_back(bar + " " + cursor_ansi + padded + "\x1b[0m " + bar);
         } else if (is_playing_row) {
-            std::string playing_ansi = ansi_for(settings_.list_playing_color) + bg_ansi_for(settings_.list_playing_bg_color);
+            const std::string& play_bg = !settings_.pl_active_bg_color.empty()
+                                             ? settings_.pl_active_bg_color
+                                             : settings_.list_playing_bg_color;
+            std::string playing_ansi = ansi_for(settings_.list_playing_color) + bg_ansi_for(play_bg);
             out.push_back(bar + " " + playing_ansi + padded + "\x1b[0m " + bar);
         } else {
             std::string list_ansi = ansi_for(settings_.list_color, false) + bg_ansi_for(settings_.list_inactive_bg_color);
@@ -3478,7 +3568,7 @@ std::vector<std::string> App::build_queue_panel(int total_width, int height) con
         for (int row = 0; row < height; ++row) {
             std::string content;
             if (row == mid_row) {
-                std::string text = apply_font_map("ADD TRACKS TO QUEUE", settings_.font_map);
+                std::string text = remap_glyphs("ADD TRACKS TO QUEUE", settings_);
                 int left = std::max(0, (inner - display_width(text)) / 2);
                 content = std::string(left, ' ') + text;
             }
@@ -3494,8 +3584,8 @@ std::vector<std::string> App::build_queue_panel(int total_width, int height) con
             bool is_row_hovering = false;
             if (idx < static_cast<int>(queue_.size())) {
                 const auto& q = queue_[idx];
-                std::string t_idx = apply_font_map(std::to_string(idx + 1), settings_.font_map);
-                std::string t_title = apply_font_map(q.title, settings_.font_map);
+                std::string t_idx = remap_glyphs(std::to_string(idx + 1), settings_);
+                std::string t_title = remap_glyphs(q.title, settings_);
                 content = pad_right(t_idx, 3) + settings_.list_separator + " " + t_title;
                 is_row_playing = has_track_ &&
                                  (q.is_local ? (current_is_local_ && q.local_path == current_path_)
@@ -3539,7 +3629,11 @@ void App::build_settings_screen(std::ostringstream& frame, int W, int player_h) 
     // preview formulas, same bottom hint/status lines, same cursor
     // placement formula. Deliberately not "improved" or restructured.
     if (W < 80) W = 80;
+    const bool no_color = no_color_enabled();
     const std::string R = "\x1b[0m", HI = "\x1b[7m";
+    const std::string ED = no_color ? "" : "\x1b[41;37m";
+    const std::string HINT_DIM = no_color ? "" : "\x1b[90m";
+    const std::string STATUS_OK = no_color ? "" : "\x1b[32m";
     // MAX_Y is the row of this panel's own bottom border; the hint line
     // and status line render below it (rows MAX_Y+1, MAX_Y+2), so the
     // total screen rows used here is MAX_Y+2 -- set to exactly match
@@ -3619,7 +3713,7 @@ void App::build_settings_screen(std::ostringstream& frame, int W, int player_h) 
                 bool sel = (i == settings_row_ && settings_col_ == 0 && mode_ != Mode::ColorEdit);
                 bool ed = (i == settings_row_ && settings_col_ == 0 && mode_ == Mode::ColorEdit);
                 std::string v = ed ? pad(color_edit_buffer_, 7) : pad(settings_get_value(i, 0), 7);
-                pos(y, 38, (sel ? HI : "") + (ed ? "\x1b[41;37m" : "") + v + R);
+                pos(y, 38, (sel ? HI : "") + (ed ? ED : "") + v + R);
             }
 
             pos(y, 48, pad(l2n[i], 7, false)); pos(y, 56, ":");
@@ -3627,7 +3721,7 @@ void App::build_settings_screen(std::ostringstream& frame, int W, int player_h) 
                 bool sel = (i == settings_row_ && settings_col_ == 1 && mode_ != Mode::ColorEdit);
                 bool ed = (i == settings_row_ && settings_col_ == 1 && mode_ == Mode::ColorEdit);
                 std::string v = ed ? pad(color_edit_buffer_, 7) : pad(settings_get_value(i, 1), 7);
-                pos(y, 59, (sel ? HI : "") + (ed ? "\x1b[41;37m" : "") + v + R);
+                pos(y, 59, (sel ? HI : "") + (ed ? ED : "") + v + R);
             }
 
             std::string valA = settings_get_value(i, 0), valB = settings_get_value(i, 1);
@@ -3662,9 +3756,9 @@ void App::build_settings_screen(std::ostringstream& frame, int W, int player_h) 
             bool sel = (i == settings_row_ && mode_ != Mode::ColorEdit);
             bool ed = (i == settings_row_ && mode_ == Mode::ColorEdit);
             std::string v = ed ? pad(color_edit_buffer_, 20) : pad(settings_get_value(i, 0), 20);
-            pos(y, 35, (sel ? HI : "") + (ed ? "\x1b[41;37m" : "") + v + R);
+            pos(y, 35, (sel ? HI : "") + (ed ? ED : "") + v + R);
 
-            if (sel && !settings_options_for(settings_tab_, i).empty()) pos(y, 57, "\x1b[90m< \u2194 >\x1b[0m");
+            if (sel && !settings_options_for(settings_tab_, i).empty()) pos(y, 57, HINT_DIM + "< \u2194 >" + R);
             y++;
         }
     } else if (settings_tab_ == 3) {
@@ -3704,7 +3798,7 @@ void App::build_settings_screen(std::ostringstream& frame, int W, int player_h) 
                 bool sel = (i == settings_row_ && mode_ != Mode::ColorEdit);
                 bool ed = (i == settings_row_ && mode_ == Mode::ColorEdit);
                 std::string v = ed ? pad(color_edit_buffer_, 20) : pad(settings_get_value(i, 0), 20);
-                pos(y, 35, (sel ? HI : "") + (ed ? "\x1b[41;37m" : "") + v + R);
+                pos(y, 35, (sel ? HI : "") + (ed ? ED : "") + v + R);
             } else {
                 int li = disp - kRefRowCount - 1;
                 char c = letters[li];
@@ -3744,9 +3838,9 @@ void App::build_settings_screen(std::ostringstream& frame, int W, int player_h) 
     }
     y++;
 
-    pos(y, 1, "\x1b[90m[TAB] Switch | [\u2191\u2193\u2190\u2192] Navigate/Cycle | [ENTER] Edit | [S] Save | [Q] Quit\x1b[0m");
+    pos(y, 1, HINT_DIM + "[TAB] Switch | [\u2191\u2193\u2190\u2192] Navigate/Cycle | [ENTER] Edit | [S] Save | [Q] Quit" + R);
     y++;
-    if (!status_line_.empty()) pos(y, 1, "\x1b[32m" + status_line_ + "\x1b[0m");
+    if (!status_line_.empty()) pos(y, 1, STATUS_OK + status_line_ + R);
 
     // 4. In-place text editing cursor placement.
     if (mode_ == Mode::ColorEdit) {
@@ -4436,8 +4530,10 @@ int App::run() {
     bool has_clip = false;
     if (settings_.autosave_enabled) {
         has_snap = load_snapshot(snap);
+        std::error_code clip_ec;
+        const bool clip_existed = fs::exists(quickstart_clip_path(), clip_ec);
         has_clip = load_quickstart_clip(clip) && !clip.samples.empty();
-        if (has_clip) delete_quickstart_clip();
+        if (has_clip || clip_existed) delete_quickstart_clip();
     }
     if (has_snap) {
         restore_snapshot(snap, /*load_track=*/!has_clip);
@@ -4491,11 +4587,25 @@ int App::run() {
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
     }
 
+    // Signal shutdown and join all background/decode/device workers BEFORE
+    // reading player state for the resume clip or tearing down miniaudio.
+    shutting_down_.store(true, std::memory_order_release);
+    startup_stop_.store(true, std::memory_order_relaxed);
+    ++handoff_gen_;
+    request_decode_cancel();
+    if (startup_scan_thread_.joinable()) startup_scan_thread_.join();
+    if (handoff_thread_.joinable()) handoff_thread_.join();
+    if (load_thread_.joinable()) load_thread_.join();
+    stop_decode_thread();
+    stop_device_worker();
+
     // Cache up to 7s of upcoming audio before stopping the player so the next
     // session starts playing immediately from memory.
     save_resume_clip();
-    ++handoff_gen_;
-    player_.stop();
+    {
+        std::lock_guard<std::mutex> lk(device_mutex_);
+        player_.stop();
+    }
     term.restore();
     save_settings(settings_);
     // Final snapshot on a clean quit -- same single-canonical-file
@@ -4505,16 +4615,11 @@ int App::run() {
         save_snapshot(build_snapshot());
         ConsoleLog::instance().log_basic("saved session snapshot on exit");
     }
-    startup_stop_.store(true, std::memory_order_relaxed);
-    if (startup_scan_thread_.joinable()) startup_scan_thread_.join();
-    if (handoff_thread_.joinable()) handoff_thread_.join();
     if (startup_scan_done_.load(std::memory_order_acquire) &&
         quickstart_dirty_.load(std::memory_order_relaxed)) {
         persist_quickstart_cache();
     }
-    if (load_thread_.joinable()) load_thread_.join();
     if (search_thread_.joinable()) search_thread_.join();
-    if (device_thread_.joinable()) device_thread_.join();
     if (bulk_add_thread_.joinable()) bulk_add_thread_.join();
     std::cout << "\nbye.\n";
     return 0;

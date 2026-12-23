@@ -21,12 +21,13 @@ static volatile sig_atomic_t g_raw_active = 0;
 static volatile sig_atomic_t g_has_orig_termios = 0;
 static struct sigaction g_prev_sigint{};
 static struct sigaction g_prev_sigterm{};
+static struct sigaction g_prev_sighup{};
 static bool g_sig_installed = false;
 
 static void restore_on_signal(int sig) {
     if (g_raw_active && g_has_orig_termios) {
         tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
-        static constexpr char kExitSeq[] = "\x1b[?25h\x1b[?1049l";
+        static constexpr char kExitSeq[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
         ssize_t ignored = write(STDOUT_FILENO, kExitSeq, sizeof(kExitSeq) - 1);
         (void)ignored;
         g_raw_active = 0;
@@ -58,6 +59,7 @@ TerminalIO::TerminalIO() {
     sa.sa_flags = 0;
     sigaction(SIGINT, &sa, &g_prev_sigint);
     sigaction(SIGTERM, &sa, &g_prev_sigterm);
+    sigaction(SIGHUP, &sa, &g_prev_sighup);
     g_sig_installed = true;
     // Alternate screen buffer: the terminal keeps a second, separate
     // grid (same dimensions as the visible one) while this is active.
@@ -91,6 +93,7 @@ void TerminalIO::restore() {
         if (g_sig_installed) {
             sigaction(SIGINT, &g_prev_sigint, nullptr);
             sigaction(SIGTERM, &g_prev_sigterm, nullptr);
+            sigaction(SIGHUP, &g_prev_sighup, nullptr);
             g_sig_installed = false;
         }
         raw_mode_active_ = false;
@@ -144,7 +147,7 @@ static bool read_byte_timeout(unsigned char& out, int timeout_ms) {
     return n == 1;
 }
 
-static int parse_escape_sequence() {
+static int parse_escape_sequence(int& pending_key) {
     constexpr int kEscTimeoutMs = 15;
     unsigned char next = 0;
     if (!read_byte_timeout(next, kEscTimeoutMs)) return KEY_ESC;
@@ -201,20 +204,27 @@ static int parse_escape_sequence() {
         }
     }
 
-    // Consume Alt+<key> or unrecognized 2-byte escape cleanly without emitting
-    // a bogus ESC or leaking the trailing byte into text/browse input.
-    return KEY_NONE;
+    // Bare ESC followed rapidly by a regular key (e.g. Esc then 'q'): return
+    // KEY_ESC now and preserve the trailing byte for the next poll_key() call
+    // so rapid quit/navigation keystrokes are never silently swallowed.
+    pending_key = static_cast<int>(next);
+    return KEY_ESC;
 }
 
 int TerminalIO::poll_key() {
     reassert_raw_mode();
+    if (pending_key_ != KEY_NONE) {
+        int k = pending_key_;
+        pending_key_ = KEY_NONE;
+        return k;
+    }
     unsigned char c = 0;
     ssize_t n;
     do {
         n = read(STDIN_FILENO, &c, 1);
     } while (n < 0 && errno == EINTR);
     if (n != 1) return KEY_NONE;
-    if (c == '\x1b') return parse_escape_sequence();
+    if (c == '\x1b') return parse_escape_sequence(pending_key_);
     return c;
 }
 
@@ -269,11 +279,43 @@ static int codepoint_width(uint32_t cp) {
 //         uint32_t cp = utf8_decode(clean, i);
 //         int w = codepoint_width(cp);
 
+static size_t skip_ansi_csi_or_osc(const std::string& s, size_t i) {
+    const size_t n = s.size();
+    if (i >= n || s[i] != '\x1b') return i;
+    ++i;
+    if (i >= n) return n;
+    unsigned char next = static_cast<unsigned char>(s[i]);
+    if (next == '[') {
+        ++i;
+        while (i < n) {
+            unsigned char b = static_cast<unsigned char>(s[i]);
+            if (b >= 0x40 && b <= 0x7E) return i + 1;
+            if (b < 0x20 || b > 0x3F) return i;
+            ++i;
+        }
+        return n;
+    }
+    if (next == ']') {
+        ++i;
+        while (i < n) {
+            if (s[i] == '\x07') return i + 1;
+            if (s[i] == '\x1b' && i + 1 < n && s[i + 1] == '\\') return i + 2;
+            ++i;
+        }
+        return n;
+    }
+    return i;
+}
+
 int display_width(const std::string& s) {
     int cols = 0;
     size_t i = 0;
     uint32_t prev_cp = 0;
     while (i < s.size()) {
+        if (s[i] == '\x1b') {
+            i = skip_ansi_csi_or_osc(s, i);
+            continue;
+        }
         uint32_t cp = utf8_decode(s, i);
         int w = codepoint_width(cp);
         // Virama conjunct subtraction: if previous char was a Virama and current is a consonant (width 1),

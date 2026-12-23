@@ -107,7 +107,7 @@ mousiki
 4. Running `cmake -B build` and `cmake --build build`.
 5. Optionally copying `./build/mousiki` to `$PREFIX/bin` or `/usr/local/bin`.
 
-> **Known caveat (`KI-03`):** If `$HOME/.config/mousiki/config.txt` does not already exist, `setup.sh` attempts `cp config.txt "$CONFIG_DIR/config.txt"`, which fails because `config.txt` is not present in the repository root. Create an empty `$HOME/.config/mousiki/config.txt` first (Mousiki populates defaults on first exit), or build directly with CMake above.
+> **Config setup:** If `$HOME/.config/mousiki/config.toml` does not already exist (and no legacy `config.txt` is present to migrate), `setup.sh` copies `config.example.toml` to `$HOME/.config/mousiki/config.toml`.
 
 ---
 

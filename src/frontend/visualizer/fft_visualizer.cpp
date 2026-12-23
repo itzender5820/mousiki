@@ -24,12 +24,19 @@ constexpr float kBandEdges[17] = {
 
 // Converts a per-step exponential smoothing alpha calibrated at kRefDt
 // into an equivalent alpha for an arbitrary frame delta `dtf`.
+float sanitize_pcm_sample(float s) {
+    if (std::isnan(s)) return 0.0f;
+    if (std::isinf(s)) return (s > 0.0f) ? 1.0f : -1.0f;
+    return s;
+}
+
 float scale_alpha_for_dt(float alpha_ref, float dtf, float ref_dt) {
-    if (dtf <= 0.0f) {
+    if (!std::isfinite(dtf) || dtf <= 0.0f || !std::isfinite(ref_dt) || ref_dt <= 0.0f) {
         return 0.0f;
     }
-    const float a = std::clamp(alpha_ref, 0.001f, 0.999f);
-    return 1.0f - std::pow(1.0f - a, dtf / ref_dt);
+    const float a = std::isfinite(alpha_ref) ? std::clamp(alpha_ref, 0.001f, 0.999f) : 0.1f;
+    const float res = 1.0f - std::pow(1.0f - a, dtf / ref_dt);
+    return std::isfinite(res) ? std::clamp(res, 0.0f, 1.0f) : 0.0f;
 }
 
 } // namespace
@@ -83,9 +90,12 @@ void FftVisualizer::compute_bands(const std::array<float, kFftSize>& ring_copy, 
         return;
     }
 
+    if (sr <= 0) {
+        sr = 44100;
+    }
     for (int i = 0; i < kFftSize; ++i) {
         const int idx = (write_pos + i) % kFftSize;
-        windowed_[i] = ring_copy[idx] * hann_[i];
+        windowed_[i] = sanitize_pcm_sample(ring_copy[idx]) * hann_[i];
     }
 
     const int usable_bins = kFftSize / 2;
@@ -102,13 +112,20 @@ void FftVisualizer::compute_bands(const std::array<float, kFftSize>& ring_copy, 
         const int hi = std::clamp(static_cast<int>(kBandEdges[b + 1] / fr), lo + 1, usable_bins);
         float e = 0.0f;
         for (int k = lo; k < hi; ++k) {
-            const float re = spectrum[k].r;
-            const float im = spectrum[k].i;
+            const float re = std::isfinite(spectrum[k].r) ? spectrum[k].r : 0.0f;
+            const float im = std::isfinite(spectrum[k].i) ? spectrum[k].i : 0.0f;
             e += re * re + im * im;
         }
+        if (!std::isfinite(e) || e < 0.0f) e = 0.0f;
         e /= static_cast<float>(hi - lo);
         const float db = 10.0f * std::log10(e / norm_ref + 1e-12f);
-        right[b] = std::clamp(db + kDbFloor, 0.0f, kDbSpan);
+        if (std::isnan(db)) {
+            right[b] = 0.0f;
+        } else if (std::isinf(db)) {
+            right[b] = (db > 0.0f) ? kDbSpan : 0.0f;
+        } else {
+            right[b] = std::clamp(db + kDbFloor, 0.0f, kDbSpan);
+        }
     }
 
     // Mirror: bass sits at center, treble falls naturally toward both edges.
@@ -122,18 +139,22 @@ void FftVisualizer::compute_bands(const std::array<float, kFftSize>& ring_copy, 
     const float up = scale_alpha_for_dt(attack_alpha_, dtf, kRefDt);
     const float down = scale_alpha_for_dt(release_alpha_, dtf, kRefDt);
     for (int b = 0; b < kMaxBands; ++b) {
-        const float a = (full[b] > smooth_bands_[b]) ? up : down;
-        smooth_bands_[b] = smooth_bands_[b] * (1.0f - a) + full[b] * a;
+        if (!std::isfinite(smooth_bands_[b])) smooth_bands_[b] = 0.0f;
+        const float target = std::isfinite(full[b]) ? std::clamp(full[b], 0.0f, kDbSpan) : 0.0f;
+        const float a = (target > smooth_bands_[b]) ? up : down;
+        const float next = smooth_bands_[b] * (1.0f - a) + target * a;
+        smooth_bands_[b] = std::isfinite(next) ? std::clamp(next, 0.0f, kDbSpan) : 0.0f;
     }
 }
 
 void FftVisualizer::push_samples(const float* samples, size_t count, int sample_rate) {
+    if (!samples || count == 0) return;
     std::lock_guard<std::mutex> lk(mtx_);
     if (sample_rate > 0) {
         sample_rate_ = sample_rate;
     }
     for (size_t i = 0; i < count; ++i) {
-        ring_[ring_write_] = samples[i];
+        ring_[ring_write_] = sanitize_pcm_sample(samples[i]);
         ring_write_ = (ring_write_ + 1) % kFftSize;
     }
 }
@@ -154,7 +175,7 @@ std::vector<int> FftVisualizer::compute_bars(int num_bars, double dt) {
         sr = sample_rate_;
     }
 
-    const float dtf = static_cast<float>(std::clamp(dt, 0.0, 0.5));
+    const float dtf = std::isfinite(dt) ? static_cast<float>(std::clamp(dt, 0.0, 0.5)) : 0.0f;
     compute_bands(ring_copy, write_pos, sr, dtf);
 
     // Cosine interpolation across mirrored 32 bands (exact match to Climusic's
@@ -182,7 +203,7 @@ std::vector<int> FftVisualizer::compute_bars(int num_bars, double dt) {
         const float tc = (1.0f - std::cos(t * kPi)) * 0.5f;
         const float val = smooth_bands_[bl] * (1.0f - tc) + smooth_bands_[br] * tc;
         // Pure linear normalized dB over [-68, -18] dB — no pow() compression or edge clamping.
-        cols_buf_[col] = std::clamp(val / kDbSpan, 0.0f, 1.0f);
+        cols_buf_[col] = std::isfinite(val) ? std::clamp(val / kDbSpan, 0.0f, 1.0f) : 0.0f;
     }
 
     // Optional positional neighbor blend (no velocity state, zero oscillation).
@@ -193,13 +214,15 @@ std::vector<int> FftVisualizer::compute_bars(int num_bars, double dt) {
             const float left = (i > 0) ? prev : cur;
             const float right = (i < num_bars - 1) ? cols_buf_[i + 1] : cur;
             prev = cur;
-            cols_buf_[i] = cur * (1.0f - viscosity_) + (left + right) * 0.5f * viscosity_;
+            const float blended = cur * (1.0f - viscosity_) + (left + right) * 0.5f * viscosity_;
+            cols_buf_[i] = std::isfinite(blended) ? std::clamp(blended, 0.0f, 1.0f) : 0.0f;
         }
     }
 
     for (int i = 0; i < num_bars; ++i) {
-        bars[i] = static_cast<int>(
-            std::round(std::clamp(cols_buf_[i], 0.0f, 1.0f) * static_cast<float>(kMaxLevel)));
+        const float norm = std::isfinite(cols_buf_[i]) ? std::clamp(cols_buf_[i], 0.0f, 1.0f) : 0.0f;
+        bars[i] = std::clamp(static_cast<int>(std::round(norm * static_cast<float>(kMaxLevel))),
+                             0, kMaxLevel);
     }
     return bars;
 }

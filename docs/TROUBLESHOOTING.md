@@ -1,9 +1,10 @@
 # Troubleshooting
 
-Start diagnosis by enabling verbose logging in `$HOME/.config/mousiki/config.txt`:
+Start diagnosis by enabling verbose logging in `$HOME/.config/mousiki/config.toml`:
 
-```text
-ConsoleVerbosity=verbose
+```toml
+[logging]
+console_verbosity = "verbose"
 ```
 
 Then inspect the live **Console overlay** (`t`) or read `$HOME/.cache/mousiki/logs/console.log` (truncated on each launch).
@@ -24,9 +25,8 @@ Then inspect the live **Console overlay** (`t`) or read `$HOME/.cache/mousiki/lo
   cmake --build build -j"$(nproc)"
   ```
 
-### `setup.sh` fails copying `config.txt`
-- **Cause (`KI-03`):** `config.txt` is not present in the repository root.
-- **Fix:** Run `mkdir -p ~/.config/mousiki && touch ~/.config/mousiki/config.txt` and re-run `setup.sh`, or build directly with CMake.
+### `setup.sh` config initialization
+- `setup.sh` copies `config.example.toml` to `$HOME/.config/mousiki/config.toml` when no `config.toml` or legacy `config.txt` exists. Existing `config.txt` files are kept untouched so Mousiki migrates them on first launch/exit.
 
 ---
 
@@ -75,15 +75,14 @@ Then inspect the live **Console overlay** (`t`) or read `$HOME/.cache/mousiki/lo
 
 ### Local audio files do not appear in the list
 - **Cause (`KI-04`):** `LocalSource::is_audio_file()` matches lowercase extensions only (`.wav`, `.mp3`, `.opus`, `.flac`, `.ogg`, `.m4a`, `.aac`, `.webm`). Rename `.MP3`/`.FLAC` to lowercase.
-- Confirm your directories are listed via `LocalMusicPath=` lines in `$HOME/.config/mousiki/config.txt` (default when empty: `$HOME/Music`, `$HOME/disk/Music`).
+- Confirm your directories are listed under `[paths]` → `local_music = [...]` in `$HOME/.config/mousiki/config.toml` (default when empty: `$HOME/Music`, `$HOME/disk/Music`).
 - On Termux, ensure storage permissions are granted (`termux-setup-storage`).
 
-### Custom `HKey*` bindings or `config.example.toml` edits have no effect
-- **`config.example.toml` (`KI-02`):** Runtime reads `$HOME/.config/mousiki/config.txt` only.
-- **Unmapped `HKey*` action:** Only the 25 active Browse-mode `HKey*` actions are dispatched by `App::resolve_hotkey_action()` (`HKeyResetPreference` has no handler, and `HKeySearchOnline` is a Search-mode prefix). See [KEYBINDINGS.md](KEYBINDINGS.md).
+### Custom `[hotkeys]` bindings have no effect
+- **Unmapped action:** Only the 25 active Browse-mode `HKey*` actions are dispatched by `App::resolve_hotkey_action()` (`HKeyResetPreference` has no handler, and `HKeySearchOnline` is a Search-mode prefix). See [KEYBINDINGS.md](KEYBINDINGS.md).
 
-### Settings reset or comments disappear from `config.txt`
-- **Cause (`KI-07`):** `App::run()` rewrites `config.txt` canonically on every clean exit. Keep backups outside `config.txt` if you maintain custom comments.
+### Settings reset or comments disappear from `config.toml`
+- **Cause (`KI-07`):** `App::run()` rewrites `config.toml` canonically on every clean exit. Keep backups outside `config.toml` if you maintain custom comments.
 
 ### Left arrow does not seek backward
 - Fixed (`KI-06` resolved): `Left` arrow is now isolated from `Shift+D` via `KeyCode`, so `Left`/`Right` seek ±5s in both track-list and queue focus, and `u`/`U` + `Shift+D` reorder the queue.

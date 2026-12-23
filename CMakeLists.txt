@@ -125,3 +125,9 @@ elseif(UNIX AND NOT APPLE)
 endif()
 
 message(STATUS "mousiki: building for ${CMAKE_SYSTEM_NAME}")
+
+option(BUILD_TESTING "Build mousiki edge-case test suite" OFF)
+if(BUILD_TESTING)
+  enable_testing()
+  add_subdirectory(tests)
+endif()
