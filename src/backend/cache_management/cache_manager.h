@@ -19,9 +19,12 @@ public:
 
     bool is_cached(const std::string& title, const std::string& ext = "opus") const;
 
+    // Strips path separators and filesystem-reserved characters, trims leading/
+    // trailing spaces and dots, and truncates safely on a UTF-8 boundary.
+    static std::string sanitize(const std::string& raw);
+
 private:
     fs::path cache_dir_;
-    static std::string sanitize(const std::string& raw);
 };
 
 } // namespace muisc

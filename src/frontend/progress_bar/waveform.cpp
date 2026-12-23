@@ -3,6 +3,7 @@
 #include "miniaudio.h"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
@@ -322,8 +323,13 @@ static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPc
     char carry[sizeof(float) - 1];
     size_t carry_len = 0;
     std::array<char, 65536> buf{};
-    ssize_t n;
-    while ((n = read(out_pipe[0], buf.data(), buf.size())) > 0) {
+    for (;;) {
+        ssize_t n = read(out_pipe[0], buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         // Prepend any bytes left from the previous read.
         size_t total = carry_len + static_cast<size_t>(n);
         size_t whole_floats = total / sizeof(float);
@@ -361,8 +367,11 @@ static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPc
     close(out_pipe[0]);
 
     int status = 0;
-    waitpid(pid, &status, 0);
-    if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0) && pcm.available.load() == 0) {
+    pid_t wrc;
+    do {
+        wrc = waitpid(pid, &status, 0);
+    } while (wrc < 0 && errno == EINTR);
+    if (!(wrc == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) && pcm.available.load() == 0) {
         pcm.decode_failed.store(true);
     }
     pcm.decode_done.store(true);

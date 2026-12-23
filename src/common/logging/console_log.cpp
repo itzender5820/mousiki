@@ -1,5 +1,6 @@
 #include "console_log.h"
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>

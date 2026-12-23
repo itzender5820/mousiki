@@ -1,16 +1,30 @@
 #include <clocale>
+#include <string>
 #include "app.h"
 #include "backend/networking/http_client.h"
 
 int main() {
+    auto try_utf8_fallback = []() {
+        static const char* kUtf8Locales[] = {"C.UTF-8", "UTF-8", "en_US.UTF-8"};
+        for (const char* loc : kUtf8Locales) {
+            if (std::setlocale(LC_ALL, loc)) {
+                return;
+            }
+        }
+    };
+
     if (!std::setlocale(LC_ALL, "")) {
-        std::setlocale(LC_ALL, "C.UTF-8");
+        try_utf8_fallback();
     } else {
         const char* cur = std::setlocale(LC_CTYPE, nullptr);
         if (cur && std::string(cur) == "C") {
-            std::setlocale(LC_ALL, "C.UTF-8");
+            try_utf8_fallback();
         }
     }
+    // Keep LC_NUMERIC on "C" so std::stod()/std::to_string() always use '.'
+    // for config files, cache files, JSON snapshots, LRC/TTML timestamps, and
+    // ffprobe output even on comma-decimal European locales.
+    std::setlocale(LC_NUMERIC, "C");
 
     // Must happen before any thread could possibly make an HTTP call
     // (lyrics fetching runs on a background thread) -- libcurl's lazy

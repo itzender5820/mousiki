@@ -1,8 +1,10 @@
 #include "native_duration.h"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -24,62 +26,116 @@ uint64_t read_le64(const uint8_t* p) {
     return uint64_t(read_le32(p)) | (uint64_t(read_le32(p + 4)) << 32);
 }
 
+ssize_t pread_all(int fd, void* buf, size_t len, off_t offset) {
+    auto* dst = static_cast<uint8_t*>(buf);
+    size_t total = 0;
+    while (total < len) {
+        ssize_t n = pread(fd, dst + total, len - total, offset + static_cast<off_t>(total));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return (total > 0) ? static_cast<ssize_t>(total) : -1;
+        }
+        if (n == 0) break;
+        total += static_cast<size_t>(n);
+    }
+    return static_cast<ssize_t>(total);
+}
+
 // MP4/M4A/AAC 'mvhd' atom.
 uint32_t parse_mp4_duration(int fd, off_t file_size) {
     off_t offset = 0;
     uint8_t hdr[8];
-    while (offset + 8 <= file_size) {
-        if (pread(fd, hdr, 8, offset) != 8) break;
-        uint32_t atom_size = read_be32(hdr);
-        if (atom_size == 0) break;
+    while (offset >= 0 && offset + 8 <= file_size) {
+        if (pread_all(fd, hdr, 8, offset) != 8) break;
+        uint64_t atom_size = read_be32(hdr);
+        off_t hdr_size = 8;
+        if (atom_size == 1) {
+            uint8_t ext[8];
+            if (offset + 16 > file_size || pread_all(fd, ext, 8, offset + 8) != 8) break;
+            atom_size = read_be64(ext);
+            hdr_size = 16;
+        } else if (atom_size == 0) {
+            atom_size = static_cast<uint64_t>(file_size - offset);
+        }
+        if (atom_size < static_cast<uint64_t>(hdr_size)) break;
+        if (atom_size > static_cast<uint64_t>(file_size - offset)) break;
 
         if (std::memcmp(hdr + 4, "moov", 4) == 0) {
-            off_t sub_offset = offset + 8;
-            off_t moov_end = offset + atom_size;
+            off_t sub_offset = offset + hdr_size;
+            off_t moov_end = offset + static_cast<off_t>(atom_size);
             while (sub_offset + 8 <= moov_end) {
                 uint8_t sub_hdr[8];
-                if (pread(fd, sub_hdr, 8, sub_offset) != 8) break;
-                uint32_t sub_size = read_be32(sub_hdr);
-                if (sub_size == 0) break;
+                if (pread_all(fd, sub_hdr, 8, sub_offset) != 8) break;
+                uint64_t sub_size = read_be32(sub_hdr);
+                off_t sub_hdr_size = 8;
+                if (sub_size == 1) {
+                    uint8_t ext[8];
+                    if (sub_offset + 16 > moov_end || pread_all(fd, ext, 8, sub_offset + 8) != 8) break;
+                    sub_size = read_be64(ext);
+                    sub_hdr_size = 16;
+                } else if (sub_size == 0) {
+                    sub_size = static_cast<uint64_t>(moov_end - sub_offset);
+                }
+                if (sub_size < static_cast<uint64_t>(sub_hdr_size)) break;
+                if (sub_size > static_cast<uint64_t>(moov_end - sub_offset)) break;
 
                 if (std::memcmp(sub_hdr + 4, "mvhd", 4) == 0) {
-                    uint8_t mvhd[32];
-                    if (pread(fd, mvhd, sizeof(mvhd), sub_offset + 8) >= 24) {
-                        uint8_t version = mvhd[0];
-                        if (version == 0) {
-                            uint32_t timescale = read_be32(mvhd + 12);
-                            uint32_t duration = read_be32(mvhd + 16);
-                            if (timescale > 0) return duration / timescale;
-                        } else if (version == 1) {
-                            uint32_t timescale = read_be32(mvhd + 20);
-                            uint64_t duration = read_be64(mvhd + 24);
-                            if (timescale > 0) return static_cast<uint32_t>(duration / timescale);
-                        }
+                    uint8_t mvhd[32]{};
+                    ssize_t got = pread_all(fd, mvhd, sizeof(mvhd), sub_offset + sub_hdr_size);
+                    if (got >= 20 && mvhd[0] == 0) {
+                        uint32_t timescale = read_be32(mvhd + 12);
+                        uint32_t duration = read_be32(mvhd + 16);
+                        if (timescale > 0) return duration / timescale;
+                    } else if (got >= 32 && mvhd[0] == 1) {
+                        uint32_t timescale = read_be32(mvhd + 20);
+                        uint64_t duration = read_be64(mvhd + 24);
+                        if (timescale > 0) return static_cast<uint32_t>(duration / timescale);
                     }
                     return 0;
                 }
-                sub_offset += sub_size;
+                sub_offset += static_cast<off_t>(sub_size);
             }
         }
-        offset += atom_size;
+        offset += static_cast<off_t>(atom_size);
     }
     return 0;
 }
 
 // OGG/Opus/Vorbis: last page's granule position.
 uint32_t parse_ogg_duration(int fd, off_t file_size) {
-    if (file_size < 4096) return 0;
+    if (file_size < 64) return 0;
+
+    // Opus granules always use a 48 kHz clock; Vorbis carries its sample rate
+    // at byte offset +12 from the "\x01vorbis" identification header.
+    uint32_t sample_rate = 48000;
+    uint8_t head[256];
+    ssize_t hlen = pread_all(fd, head, std::min<size_t>(sizeof(head), static_cast<size_t>(file_size)), 0);
+    if (hlen >= 24) {
+        static const uint8_t kVorbisMagic[7] = {0x01, 'v', 'o', 'r', 'b', 'i', 's'};
+        for (ssize_t i = 0; i + 16 <= hlen; ++i) {
+            if (std::memcmp(head + i, "OpusHead", 8) == 0) {
+                sample_rate = 48000;
+                break;
+            }
+            if (std::memcmp(head + i, kVorbisMagic, sizeof(kVorbisMagic)) == 0) {
+                uint32_t sr = read_le32(head + i + 12);
+                if (sr > 0) sample_rate = sr;
+                break;
+            }
+        }
+    }
+
     off_t seek_pos = (file_size > 65536) ? (file_size - 65536) : 0;
     size_t read_len = static_cast<size_t>(file_size - seek_pos);
 
     std::vector<uint8_t> buf(read_len);
-    if (pread(fd, buf.data(), read_len, seek_pos) != static_cast<ssize_t>(read_len)) return 0;
+    if (pread_all(fd, buf.data(), read_len, seek_pos) != static_cast<ssize_t>(read_len)) return 0;
 
     for (ssize_t i = static_cast<ssize_t>(read_len) - 14; i >= 0; --i) {
         if (std::memcmp(buf.data() + i, "OggS", 4) == 0) {
             uint64_t granule = read_le64(buf.data() + i + 6);
             if (granule > 0 && granule != static_cast<uint64_t>(-1)) {
-                return static_cast<uint32_t>(granule / 48000); // standard Opus 48kHz clock
+                return static_cast<uint32_t>(granule / sample_rate);
             }
         }
     }
@@ -101,14 +157,14 @@ uint32_t parse_mp3_duration(int fd, off_t file_size) {
 
     off_t offset = 0;
     uint8_t id3_hdr[10];
-    if (pread(fd, id3_hdr, 10, 0) == 10 && std::memcmp(id3_hdr, "ID3", 3) == 0) {
+    if (pread_all(fd, id3_hdr, 10, 0) == 10 && std::memcmp(id3_hdr, "ID3", 3) == 0) {
         uint32_t tag_size = ((id3_hdr[6] & 0x7F) << 21) | ((id3_hdr[7] & 0x7F) << 14) |
                              ((id3_hdr[8] & 0x7F) << 7) | (id3_hdr[9] & 0x7F);
         offset = 10 + tag_size;
     }
 
     uint8_t scan_buf[8192];
-    ssize_t read_bytes = pread(fd, scan_buf, sizeof(scan_buf), offset);
+    ssize_t read_bytes = pread_all(fd, scan_buf, sizeof(scan_buf), offset);
     if (read_bytes < 4) return 0;
 
     for (ssize_t i = 0; i < read_bytes - 4; ++i) {
@@ -141,7 +197,8 @@ uint32_t parse_mp3_duration(int fd, off_t file_size) {
                 }
             }
             off_t audio_bytes = (file_size > offset) ? (file_size - offset) : 0;
-            return static_cast<uint32_t>((audio_bytes * 8) / (bitrate_kbps * 1000));
+            return static_cast<uint32_t>((static_cast<uint64_t>(audio_bytes) * 8ULL) /
+                                         (static_cast<uint64_t>(bitrate_kbps) * 1000ULL));
         }
     }
     return 0;
@@ -150,7 +207,7 @@ uint32_t parse_mp3_duration(int fd, off_t file_size) {
 // FLAC STREAMINFO block.
 uint32_t parse_flac_duration(int fd) {
     uint8_t buf[42];
-    if (pread(fd, buf, 42, 0) != 42 || std::memcmp(buf, "fLaC", 4) != 0 || (buf[4] & 0x7F) != 0) return 0;
+    if (pread_all(fd, buf, 42, 0) != 42 || std::memcmp(buf, "fLaC", 4) != 0 || (buf[4] & 0x7F) != 0) return 0;
     uint32_t sample_rate = (uint32_t(buf[18]) << 12) | (uint32_t(buf[19]) << 4) | (uint32_t(buf[20]) >> 4);
     uint64_t total_samples = (uint64_t(buf[20] & 0x0F) << 32) | (uint64_t(buf[21]) << 24) |
                               (uint64_t(buf[22]) << 16) | (uint64_t(buf[23]) << 8) | uint64_t(buf[24]);

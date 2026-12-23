@@ -8,8 +8,8 @@ namespace muisc {
 // gives us a title before we commit to a deterministic cache filename.
 static bool probe_title(const std::string& query, std::string& id, std::string& title, std::string& artist) {
     std::string cmd = ytdlp_binary() + " --ignore-config -4 --no-warnings --match-filters \"categories *= 'Music' & duration >= 90\" --flat-playlist "
-                       "--print \"%(id)s\t%(title)s\t%(uploader)s\" "
-                       "\"ytsearch10:" + query + "\"";
+                       "--print \"%(id)s\t%(title)s\t%(uploader)s\" " +
+                       shell_quote("ytsearch10:" + query);
     ProcResult r = run_capture(cmd);
     if (!r.ok() || r.out.empty()) return false;
 

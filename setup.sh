@@ -118,7 +118,17 @@ zlib_dev_installed() {
     if check_command pkg-config && pkg-config --exists zlib 2>/dev/null; then
         return 0
     fi
-    [ -f /usr/include/zlib.h ] || [ -f /usr/local/include/zlib.h ]
+    if [ -f /usr/include/zlib.h ] || [ -f /usr/local/include/zlib.h ]; then
+        return 0
+    fi
+    if [ "$OS" = "Darwin" ] && check_command xcrun; then
+        local sdk
+        sdk="$(xcrun --show-sdk-path 2>/dev/null || true)"
+        if [ -n "$sdk" ] && [ -f "$sdk/usr/include/zlib.h" ]; then
+            return 0
+        fi
+    fi
+    return 1
 }
 
 if zlib_dev_installed; then
@@ -277,7 +287,9 @@ if [ ${#MISSING[@]} -gt 0 ]; then
             esac
         done
 
-        HOMEBREW_NO_AUTO_UPDATE=1 brew install "${BREW_DEPS[@]}"
+        if [ ${#BREW_DEPS[@]} -gt 0 ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install "${BREW_DEPS[@]}"
+        fi
 
     elif [ "$OS" = "Linux" ]; then
 
@@ -378,8 +390,12 @@ CONFIG_DIR="$HOME/.config/mousiki"
 mkdir -p "$CONFIG_DIR"
 
 if [ ! -f "$CONFIG_DIR/config.txt" ]; then
-    cp config.txt "$CONFIG_DIR/config.txt"
-    echo "Created $CONFIG_DIR/config.txt"
+    if [ -f config.txt ]; then
+        cp config.txt "$CONFIG_DIR/config.txt"
+        echo "Created $CONFIG_DIR/config.txt"
+    else
+        echo "No config.txt template in repo; mousiki will use built-in defaults and save $CONFIG_DIR/config.txt on exit."
+    fi
 else
     echo "Existing config found. Keeping current file."
 fi

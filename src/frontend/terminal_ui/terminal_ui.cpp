@@ -3,27 +3,62 @@
 #include "common/ligature_handling/indic_handler.h"
 #include "common/text_sanitizer/utf8_util.h"
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstdint>
+#include <cwchar>
 #include <iostream>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
-#include <cwchar>
 
 namespace muisc {
 
 static struct termios g_orig_termios;
+static volatile sig_atomic_t g_raw_active = 0;
+static volatile sig_atomic_t g_has_orig_termios = 0;
+static struct sigaction g_prev_sigint{};
+static struct sigaction g_prev_sigterm{};
+static bool g_sig_installed = false;
+
+static void restore_on_signal(int sig) {
+    if (g_raw_active && g_has_orig_termios) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
+        static constexpr char kExitSeq[] = "\x1b[?25h\x1b[?1049l";
+        ssize_t ignored = write(STDOUT_FILENO, kExitSeq, sizeof(kExitSeq) - 1);
+        (void)ignored;
+        g_raw_active = 0;
+    }
+    struct sigaction sa{};
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    sigaction(sig, &sa, nullptr);
+    raise(sig);
+}
 
 TerminalIO::TerminalIO() {
-    struct termios raw;
-    tcgetattr(STDIN_FILENO, &g_orig_termios);
-    raw = g_orig_termios;
+    if (tcgetattr(STDIN_FILENO, &g_orig_termios) != 0) {
+        raw_mode_active_ = false;
+        return;
+    }
+    g_has_orig_termios = 1;
+    struct termios raw = g_orig_termios;
     raw.c_lflag &= ~(ECHO | ICANON);
     raw.c_cc[VMIN] = 0;
     raw.c_cc[VTIME] = 0;
     tcsetattr(STDIN_FILENO, TCSANOW, &raw);
     raw_mode_active_ = true;
+    g_raw_active = 1;
+
+    struct sigaction sa{};
+    sa.sa_handler = restore_on_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, &g_prev_sigint);
+    sigaction(SIGTERM, &sa, &g_prev_sigterm);
+    g_sig_installed = true;
     // Alternate screen buffer: the terminal keeps a second, separate
     // grid (same dimensions as the visible one) while this is active.
     // "\x1b[H" homing the cursor and any accidental scroll it causes
@@ -52,6 +87,12 @@ void TerminalIO::restore() {
     if (raw_mode_active_) {
         tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
         std::cout << "\x1b[?25h" << "\x1b[?1049l" << std::flush; // show cursor, leave alt-screen
+        g_raw_active = 0;
+        if (g_sig_installed) {
+            sigaction(SIGINT, &g_prev_sigint, nullptr);
+            sigaction(SIGTERM, &g_prev_sigterm, nullptr);
+            g_sig_installed = false;
+        }
         raw_mode_active_ = false;
     }
 }
@@ -77,11 +118,30 @@ void TerminalIO::reassert_raw_mode() {
 }
 
 static bool read_byte_timeout(unsigned char& out, int timeout_ms) {
-    struct pollfd pfd{};
-    pfd.fd = STDIN_FILENO;
-    pfd.events = POLLIN;
-    if (poll(&pfd, 1, timeout_ms) <= 0) return false;
-    return read(STDIN_FILENO, &out, 1) == 1;
+    using clock = std::chrono::steady_clock;
+    const auto deadline = clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        auto now = clock::now();
+        if (now >= deadline) return false;
+        int remaining = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        if (remaining <= 0) remaining = 1;
+        struct pollfd pfd{};
+        pfd.fd = STDIN_FILENO;
+        pfd.events = POLLIN;
+        int rc = poll(&pfd, 1, remaining);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (rc == 0) return false;
+        break;
+    }
+    ssize_t n;
+    do {
+        n = read(STDIN_FILENO, &out, 1);
+    } while (n < 0 && errno == EINTR);
+    return n == 1;
 }
 
 static int parse_escape_sequence() {
@@ -149,7 +209,11 @@ static int parse_escape_sequence() {
 int TerminalIO::poll_key() {
     reassert_raw_mode();
     unsigned char c = 0;
-    if (read(STDIN_FILENO, &c, 1) != 1) return KEY_NONE;
+    ssize_t n;
+    do {
+        n = read(STDIN_FILENO, &c, 1);
+    } while (n < 0 && errno == EINTR);
+    if (n != 1) return KEY_NONE;
     if (c == '\x1b') return parse_escape_sequence();
     return c;
 }

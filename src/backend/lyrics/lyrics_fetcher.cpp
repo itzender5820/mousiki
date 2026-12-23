@@ -5,6 +5,7 @@
 #include "common/tiny_json.h"
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <limits>

@@ -119,15 +119,24 @@ ProcResult run_capture(const std::string& cmd, bool merge_stderr) {
 
     std::array<char, 4096> buf{};
     std::ostringstream oss;
-    ssize_t n;
-    while ((n = read(out_pipe[0], buf.data(), buf.size())) > 0) {
+    for (;;) {
+        ssize_t n = read(out_pipe[0], buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         oss.write(buf.data(), static_cast<std::streamsize>(n));
     }
     close(out_pipe[0]);
     result.out = oss.str();
 
     int status = 0;
-    if (waitpid(pid, &status, 0) == pid && WIFEXITED(status)) {
+    pid_t wrc;
+    do {
+        wrc = waitpid(pid, &status, 0);
+    } while (wrc < 0 && errno == EINTR);
+    if (wrc == pid && WIFEXITED(status)) {
         result.exit_code = WEXITSTATUS(status);
     } else {
         result.exit_code = -1;

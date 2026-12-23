@@ -2,8 +2,10 @@
 #include "common/logging/console_log.h"
 #include "frontend/terminal_ui/lyrics_renderer.h"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
@@ -13,9 +15,6 @@
 #include <thread>
 #include <unistd.h>
 #include <sys/utsname.h>
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
 
 #include <unordered_set>
 
@@ -1283,8 +1282,10 @@ void App::write_load_timing_log(const std::string& title, bool is_local, double 
     if (!log.is_open()) return;
 
     auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm tmv{};
+    localtime_r(&now, &tmv);
     char timebuf[32];
-    std::strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
+    std::strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S", &tmv);
 
     log << timebuf << " track=\"" << title << "\" source=" << (is_local ? "local" : "online");
     if (!is_local) log << " resolve=" << t_resolve << "s";
@@ -2714,13 +2715,9 @@ void App::handle_key(int key) {
                 std::error_code ec;
                 fs::create_directories(dest_dir, ec);
 
-                std::string safe_name = metadata_.name;
-                for (char& c : safe_name) if (c == '/' || c == '\\') c = '_';
                 std::string safe_artist = (metadata_.artist == "-" ? "" : metadata_.artist);
-                for (char& c : safe_artist) if (c == '/' || c == '\\') c = '_';
-
-                std::string filename = safe_artist.empty() ? safe_name : safe_name + " - " + safe_artist;
-                filename += current_path_.extension().string();
+                std::string raw_stem = safe_artist.empty() ? metadata_.name : metadata_.name + " - " + safe_artist;
+                std::string filename = CacheManager::sanitize(raw_stem) + current_path_.extension().string();
 
                 fs::path dest_path = fs::path(dest_dir) / filename;
                 if (fs::exists(dest_path, ec)) {

@@ -64,8 +64,8 @@ static bool json_get_number(const std::string& json, const std::string& key, dou
 
 std::vector<OnlineResult> OnlineSource::search(const std::string& query, int count) {
     std::vector<OnlineResult> results;
-    std::string cmd = ytdlp_binary() + " --ignore-config -4 --no-warnings --match-filters \"categories *= 'Music' & duration >= 90\" --flat-playlist -j "
-                       "\"ytsearch" + std::to_string(count) + ":" + query + "\"";
+    std::string cmd = ytdlp_binary() + " --ignore-config -4 --no-warnings --match-filters \"categories *= 'Music' & duration >= 90\" --flat-playlist -j " +
+                       shell_quote("ytsearch" + std::to_string(count) + ":" + query);
     ProcResult r = run_capture(cmd);
     if (r.out.empty()) return results;
 

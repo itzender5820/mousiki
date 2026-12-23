@@ -8,7 +8,10 @@ namespace muisc {
 
 bool LocalSource::is_audio_file(const fs::path& p) {
     static const std::set<std::string> exts = {".wav", ".mp3", ".opus", ".flac", ".ogg", ".m4a", ".aac", ".webm"};
-    return exts.count(p.extension().string()) > 0;
+    std::string ext = p.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return exts.count(ext) > 0;
 }
 
 void LocalSource::scan_incremental(const std::vector<std::string>& custom_paths,
@@ -70,12 +73,13 @@ std::vector<LocalTrack> LocalSource::scan(const std::vector<std::string>& custom
 }
 
 std::optional<LocalTrack> LocalSource::find(const std::string& query, const std::vector<std::string>& custom_paths) const {
+    auto to_lower = [](unsigned char c) { return static_cast<char>(std::tolower(c)); };
     std::string needle = query;
-    std::transform(needle.begin(), needle.end(), needle.begin(), ::tolower);
+    std::transform(needle.begin(), needle.end(), needle.begin(), to_lower);
 
     for (const auto& track : scan(custom_paths)) {
         std::string hay = track.title;
-        std::transform(hay.begin(), hay.end(), hay.begin(), ::tolower);
+        std::transform(hay.begin(), hay.end(), hay.begin(), to_lower);
         if (hay.find(needle) != std::string::npos) return track;
     }
     return std::nullopt;

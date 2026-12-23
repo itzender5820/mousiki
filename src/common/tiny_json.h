@@ -10,6 +10,7 @@
 // returning a Null-ish/empty result rather than throwing; a corrupt or
 // half-written snapshot.json should never crash the app, it should just
 // fail to restore.
+#include <cctype>
 #include <map>
 #include <memory>
 #include <string>

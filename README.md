@@ -1,4 +1,4 @@
-# Mousiki
+# Mousiki [ BETA ]
 
 Fast, lean C++17 terminal music player built around a native POSIX TUI with minimal runtime dependencies.
 
@@ -9,6 +9,28 @@ Fast, lean C++17 terminal music player built around a native POSIX TUI with mini
 [![Platform](https://img.shields.io/badge/Platform-Linux_%7C_Android_(Termux)_%7C_macOS-brightgreen.svg)](docs/INSTALLATION.md)
 
 ---
+
+## Why `[ BETA ]`?
+
+I usually develop and manage Mousiki's Git history locally, and it has been about 3 months since the last update. I finally have holiday time with a lot of features and improvements planned in mind — the first step is pushing this **new directory structure** cleanly before landing the rest of the roadmap.
+
+### Not Yet Implemented (Staged Files & Markdown Plans)
+
+- **Empty placeholder source & test files** (0-byte scaffolds kept for the new layout):
+  - `src/backend/online_music/source.h`
+  - `src/common/console/tty_control.{h,cpp}`
+  - `src/common/core_maths/math_util.h`
+  - `src/frontend/settings_ui/settings_overlay.{h,cpp}`
+  - `src/frontend/visualizer/oscilloscope_visualizer.{h,cpp}`, `src/frontend/visualizer/visualizer.h`
+  - `tests/broken_audio.cpp`, `tests/stub_pcm.cpp` (no automated test suite wired into `CMakeLists.txt` yet — `KI-21`)
+- **Config & docs plans not yet wired into runtime:**
+  - [config.example.toml](config.example.toml) — planned TOML config schema (`KI-02`); runtime still reads/writes `$HOME/.config/mousiki/config.txt`.
+  - [docs/FILESYSTEM.md](docs/FILESYSTEM.md) (Section 2) — final planned XDG directory layout (`.cache/mousiki/{lrc,music}`, `.config/mousiki/config.toml`, `.local/lib/mousiki/`, `.local/share/mousiki/{playlist,profile,usr}`, `.local/state/mousiki/{last_session.toml,logs,user_history.toml}`); runtime still uses Section 1 paths (`KI-19`).
+  - [SUPPORT.md](SUPPORT.md) — `MSK-*` error-code registry; only `MSK-PLY005` is currently emitted in source, while other messages remain free-form (`KI-12`).
+  - [docs/FEATURES.md](docs/FEATURES.md) — planned features not yet implemented (playlists, favorites & liked songs, gapless playback & crossfade, 16-band EQ / audio effects / spatial audio, ReplayGain / volume normalization, metadata editing, manual lyrics editing & offset, MusicBrainz scrobbling, Discord RPC, AI lyrics transcription, detachable UI & widgets, listen together & radio mode, sleep mode, `mousiki-sdk` / `mousiki-ndk` plugin API, profile / friends list / plugin store, config export / import, and memory usage screen).
+- **Planned integration not present in this tree:** `submodules/lyrics_pot/` is referenced in roadmap/policy docs for future integration, but is not included in this checkout or linked from `CMakeLists.txt`.
+
+See [KNOWN-ISSUES.md](KNOWN-ISSUES.md) for the full list of current limitations and technical debt.
 
 ## Snapshot
 
@@ -22,7 +44,7 @@ Fast, lean C++17 terminal music player built around a native POSIX TUI with mini
 | UI & Visuals | Raw POSIX `termios` alt-screen TUI (`40..200` cols), rotating Braille disk art, 2048-pt `kiss_fftr` spectrum strip, Braille audio-reactive 3D sphere, dual-pass Braille waveform |
 | Online Media | `yt-dlp` subprocess (`posix_spawnp`) for YouTube search, streaming download to cache, and playlist bulk-add |
 | Lyrics Pipeline | Local sidecar `.lrc` → Better Lyrics (HTTPS, word-synced TTML) → KuGou (HTTP, KRC + `zlib`) → LRCLIB (HTTPS, line-synced) |
-| Submodule Status | `submodules/lyrics_pot/` is staged in-tree and **not yet linked** into the main binary |
+| Submodule Status | `submodules/lyrics_pot/` is planned and **not present or linked** in this checkout |
 | Target OS Policy | POSIX-only (`CONTRIBUTING.md`: Linux, Android/Termux, macOS; OpenBSD untested) |
 
 ## Quick Build
@@ -89,7 +111,7 @@ Browse-mode keys are currently hardcoded in `src/app.cpp`; see [docs/KEYBINDINGS
 | `src/common/` | `settings`, `process_util`, `tiny_json`, `logging/`, `ligature_handling/`, `text_sanitizer/` |
 | `src/frontend/` | `terminal_ui/`, `artworks/`, `progress_bar/`, `visualizer/` |
 | `third_party/` | Vendored `miniaudio.h` (Unlicense/MIT-0) and `kissfft/` (BSD-3-Clause) |
-| `submodules/lyrics_pot/` | Standalone C++20 `lyrics-plus` port (not yet integrated) |
+| `submodules/lyrics_pot/` | Planned C++20 `lyrics-plus` integration (not present in this checkout or linked) |
 | `docs/` | Technical documentation |
 
 ## Documentation Index

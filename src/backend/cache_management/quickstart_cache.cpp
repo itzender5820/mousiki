@@ -1,4 +1,5 @@
 #include "quickstart_cache.h"
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -237,6 +238,8 @@ bool save_quickstart_cache(const std::vector<QuickstartEntry>& entries) {
     ec.clear();
     fs::rename(tmp, p, ec);
     if (ec) {
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
         // Cross-device or rename failure — fall back to direct write.
         std::ofstream direct(p, std::ios::trunc | std::ios::binary);
         if (!direct.is_open()) {
