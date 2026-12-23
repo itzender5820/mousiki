@@ -14,6 +14,10 @@ Fast, lean C++17 terminal music player built around a native POSIX TUI with mini
 
 I usually develop and manage Mousiki's Git history locally, and it has been about 3 months since the last update. I finally have holiday time with a lot of features and improvements planned in mind — the first step is pushing this **new directory structure** cleanly before landing the rest of the roadmap.
 
+# PREVIEW
+
+![Mousiki Preview](./preview.gif)
+
 ### Not Yet Implemented (Staged Files & Markdown Plans)
 
 - **Empty placeholder source & test files** (0-byte scaffolds kept for the new layout):
