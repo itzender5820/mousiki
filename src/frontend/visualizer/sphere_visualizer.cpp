@@ -89,7 +89,7 @@ std::vector<std::string> SphereVisualizer::render(int cols, int rows, const std:
     // outside the panel are already safely clipped by set_pixel's bounds
     // check, so there's no risk in sizing this generously.
     const float base_radius = 2.6f;
-    const float camera_dist = 7.0f;
+    const float camera_dist = 14.0f;
     const float visual_scale = std::min(pix_w, pix_h) * 2.8f;
     float bass_scale = std::clamp(bass * 0.9f, 0.0f, 1.4f);
 
