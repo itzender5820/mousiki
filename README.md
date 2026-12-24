@@ -4,9 +4,16 @@ Fast, lean C++17 terminal music player built around a native POSIX TUI with mini
 
 > **Design philosophy:** "Personal preference is not a compromise—it's the design goal."
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Language](https://img.shields.io/badge/Language-C%2B%2B17-orange.svg)](CMakeLists.txt)
-[![Platform](https://img.shields.io/badge/Platform-Linux_%7C_Android_(Termux)_%7C_macOS-brightgreen.svg)](docs/INSTALLATION.md)
+<div align="center">
+
+![Language](https://img.shields.io/badge/Language-C%2B%2B17-blue?style=flat&logo=cplusplus)
+![license](https://img.shields.io/badge/license-Apache%202.0-blue?style=flat&logo=github)
+
+![Linux](https://img.shields.io/badge/Linux-Linux-success?style=flat&logo=linux)
+![MacOS](https://img.shields.io/badge/MacOS-MacOS-success?style=flat&logo=apple)
+![android](https://img.shields.io/badge/android-Android-success?style=flat&logo=android)
+![OpenBSD](https://img.shields.io/badge/OpenBSD-OpenBSD-critical?style=flat&logo=openbsd)
+</div>
 
 ---
 
