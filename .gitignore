@@ -3,3 +3,4 @@ build/
 UI_elements.txt
 UI_concept.txt
 tests/pty/__pycache__
+submodule/
