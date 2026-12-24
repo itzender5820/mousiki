@@ -2,3 +2,4 @@ build/
 .DS_Store
 UI_elements.txt
 UI_concept.txt
+tests/pty/__pycache__
