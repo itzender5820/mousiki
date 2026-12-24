@@ -1,6 +1,8 @@
 #include "settings.h"
+#include "error_codes.h"
 #include "text_sanitizer/utf8_util.h"
 #include "tiny_toml.h"
+#include "xdg_paths.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -471,8 +473,10 @@ void apply_default_hotkeys(Settings& s) {
             {"HKeyPlayPreviousSong",            "b"},
             {"HKeySeekForward",                 "ARROW_KEY_RIGHT"},
             {"HKeySeekBackward",                "ARROW_KEY_LEFT"},
-            {"HKeyIncreaseVolume",              "1"},
-            {"HKeyDecreaseVolume",              "2"},
+            {"HKeyIncreaseVolume",              "+"},
+            {"HKeyDecreaseVolume",              "-"},
+            {"HKeyToggleRepeat",                "r"},
+            {"HKeyToggleShuffle",               "z"},
             {"HKeyAddHoveringSongToQueue",      "a"},
             {"HKeyRemoveHoveringSongFromQueue", "d"},
             {"HKeySwitchBetweenCards",          "TAB"},
@@ -503,22 +507,16 @@ void apply_default_hotkeys(Settings& s) {
 // =====================================================================
 
 fs::path config_path() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
-    return base / ".config" / "mousiki" / "config.toml";
+    return xdg_config_dir() / "config.toml";
 }
 
 // Legacy paths for migration
 static fs::path legacy_config_txt_path() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
-    return base / ".config" / "mousiki" / "config.txt";
+    return xdg_config_dir() / "config.txt";
 }
 
 static fs::path legacy_settings_path() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
-    return base / ".config" / "mousiki" / "settings.txt";
+    return xdg_config_dir() / "settings.txt";
 }
 
 // =====================================================================
@@ -1057,10 +1055,104 @@ static Settings load_from_legacy(const fs::path& path) {
 static Settings load_from_toml(const fs::path& path) {
     Settings s;
     std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) return s;
+    if (!in.is_open()) {
+        s.load_warnings.push_back(format_error(ErrorCode::CFG100,
+                                               "cannot open config file; defaults restored"));
+        return s;
+    }
     std::ostringstream oss;
     oss << in.rdbuf();
-    tinytoml::Document doc = tinytoml::parse(oss.str());
+    const std::string raw = oss.str();
+    tinytoml::Document doc = tinytoml::parse(raw);
+
+    // Detect non-empty, non-comment config files that yielded zero valid entries.
+    if (doc.sections.empty()) {
+        std::istringstream chk(raw);
+        std::string line;
+        bool has_content = false;
+        while (std::getline(chk, line)) {
+            std::string t = trim(line);
+            if (!t.empty() && t[0] != '#') {
+                has_content = true;
+                break;
+            }
+        }
+        if (has_content) {
+            s.load_warnings.push_back(format_error(ErrorCode::CFG100,
+                                                   "config file is invalid; defaults restored"));
+        }
+    }
+
+    auto warn_cfg = [&](ErrorCode code, const std::string& detail) {
+        if (s.load_warnings.size() < 32) {
+            s.load_warnings.push_back(format_error(code, detail));
+        }
+    };
+
+    auto is_known_key = [](const std::string& sec, const std::string& key) -> bool {
+        if (sec == "hotkeys" || sec.rfind("font.", 0) == 0) return true;
+        if (sec == "colors.frame") {
+            return key == "border_top" || key == "border_bottom" || key == "disk_top" ||
+                   key == "disk_bottom" || key == "disk_color_gradient" || key == "metadata_key" ||
+                   key == "metadata_val" || key == "viz_left" || key == "viz_gradient_left" ||
+                   key == "viz_center" || key == "viz_right" || key == "viz_gradient_right" ||
+                   key == "progress_bar_played" || key == "progress_bar_pending" ||
+                   key == "progress_timestamp" || key == "button" || key == "status";
+        }
+        if (sec == "colors.list") {
+            return key == "inactive_fg" || key == "inactive_bg" || key == "playing_fg" ||
+                   key == "playing_bg" || key == "cursor_fg" || key == "cursor_bg" ||
+                   key == "pl_active_bg";
+        }
+        if (sec == "colors.queue") {
+            return key == "inactive_fg" || key == "inactive_bg" || key == "playing_fg" ||
+                   key == "playing_bg" || key == "cursor_fg" || key == "cursor_bg";
+        }
+        if (sec == "colors.lyrics") {
+            return key == "inactive_fg" || key == "inactive_bg" || key == "active_line_fg" ||
+                   key == "active_line_bg" || key == "active_word_fg" || key == "active_word_bg" ||
+                   key == "lyr_inactive_fg" || key == "lyr_active_line_fg" ||
+                   key == "lyr_active_word_fg";
+        }
+        if (sec == "element.ui") {
+            return key == "disk" || key == "dummy_buttons" || key == "queue" ||
+                   key == "waveform" || key == "lyrics" || key == "lyrics_placeholder_ball" ||
+                   key == "visualizer";
+        }
+        if (sec == "ui.borders") {
+            return key == "upper_left" || key == "upper_right" || key == "bottom_left" ||
+                   key == "lower_right" || key == "vertical" || key == "horizontal" ||
+                   key == "separator" || key == "list_separator";
+        }
+        if (sec == "animation") {
+            return key == "visualizer_fluidity" || key == "visualizer_degradation_speed" ||
+                   key == "visualizer_viscosity" || key == "waveform_style" ||
+                   key == "disk_rotation_speed" || key == "playback_mode" ||
+                   key == "lyrics_alignment" || key == "lyrics_animation" ||
+                   key == "listing_style" || key == "sort_as" || key == "viz_style" ||
+                   key == "viz_bands" || key == "viz_density" || key == "theme_name";
+        }
+        if (sec == "logging") {
+            return key == "console_verbosity" || key == "show_status_messages";
+        }
+        if (sec == "autosave") {
+            return key == "enabled" || key == "indicator" || key == "delay_in_sec" ||
+                   key == "char" || key == "indicator_type" || key == "color_1" ||
+                   key == "color_2";
+        }
+        if (sec == "paths") return key == "local_music";
+        if (sec == "about") return key == "lines";
+        return false;
+    };
+
+    for (const auto& sec : doc.sections) {
+        for (const auto& e : sec.entries) {
+            if (!is_known_key(sec.name, e.key)) {
+                warn_cfg(ErrorCode::CFG101,
+                         "unknown setting " + (sec.name.empty() ? e.key : (sec.name + "." + e.key)) + " ignored");
+            }
+        }
+    }
 
     auto load_color = [&](const char* section, const char* key, std::string& field) {
         if (const auto* v = doc.find(section, key)) {
@@ -1300,7 +1392,12 @@ Settings load_settings() {
 
     Settings s;
     if (fs::exists(cfg, ec)) {
-        s = load_from_toml(cfg);
+        if (fs::is_directory(cfg, ec)) {
+            s.load_warnings.push_back(format_error(ErrorCode::CFG100,
+                                                   "config path is a directory; defaults restored"));
+        } else {
+            s = load_from_toml(cfg);
+        }
     } else if (fs::exists(legacy_config_txt_path(), ec)) {
         s = load_from_config(legacy_config_txt_path());
     } else if (fs::exists(legacy_settings_path(), ec)) {

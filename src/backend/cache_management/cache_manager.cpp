@@ -1,4 +1,6 @@
 #include "cache_manager.h"
+#include "common/error_codes.h"
+#include "common/xdg_paths.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -6,11 +8,12 @@
 namespace muisc {
 
 CacheManager::CacheManager() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
-    cache_dir_ = base / ".cache" / "mousiki";
+    cache_dir_ = xdg_cache_dir();
     std::error_code ec;
-    fs::create_directories(cache_dir_, ec); // ignore failure, we surface it on first write instead
+    fs::create_directories(cache_dir_, ec);
+    if (ec) {
+        last_error_ = format_error(ErrorCode::FIL100, "cannot create cache directory: " + ec.message());
+    }
 }
 
 std::string CacheManager::sanitize(const std::string& raw) {

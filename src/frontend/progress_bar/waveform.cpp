@@ -1,4 +1,5 @@
 #include "waveform.h"
+#include "common/error_codes.h"
 #include "common/process_util.h"
 #include "miniaudio.h"
 #include <algorithm>
@@ -27,14 +28,6 @@ float sanitize_sample(float x) {
 }
 
 } // namespace
-
-void DecodeControl::request_cancel() {
-    cancel.store(true, std::memory_order_release);
-    std::lock_guard<std::mutex> lk(pid_mutex);
-    if (active_pid > 0) {
-        ::kill(active_pid, SIGTERM);
-    }
-}
 
 BrailleColumn WaveformQuantizer::get_column(int level) {
     switch (level) {
@@ -302,54 +295,7 @@ static bool stream_decode_miniaudio(const fs::path& file_path, StreamingPcm& pcm
 }
 
 static int wait_and_reap_child(pid_t pid, bool cancelled, DecodeControl* control) {
-    int status = 0;
-    if (cancelled) {
-        if (control) {
-            std::lock_guard<std::mutex> lk(control->pid_mutex);
-            if (control->active_pid == pid) ::kill(pid, SIGTERM);
-        } else {
-            ::kill(pid, SIGTERM);
-        }
-        bool reaped = false;
-        for (int attempt = 0; attempt < 20; ++attempt) {
-            pid_t wrc = waitpid(pid, &status, WNOHANG);
-            if (wrc == pid || (wrc < 0 && errno != EINTR)) {
-                reaped = true;
-                break;
-            }
-            usleep(10000);
-        }
-        if (!reaped) {
-            if (control) {
-                std::lock_guard<std::mutex> lk(control->pid_mutex);
-                if (control->active_pid == pid) ::kill(pid, SIGKILL);
-            } else {
-                ::kill(pid, SIGKILL);
-            }
-        }
-        if (control) {
-            std::lock_guard<std::mutex> lk(control->pid_mutex);
-            if (control->active_pid == pid) control->active_pid = -1;
-        }
-        if (!reaped) {
-            pid_t wrc;
-            do {
-                wrc = waitpid(pid, &status, 0);
-            } while (wrc < 0 && errno == EINTR);
-            return (wrc == pid) ? status : -1;
-        }
-        return status;
-    }
-
-    if (control) {
-        std::lock_guard<std::mutex> lk(control->pid_mutex);
-        if (control->active_pid == pid) control->active_pid = -1;
-    }
-    pid_t wrc;
-    do {
-        wrc = waitpid(pid, &status, 0);
-    } while (wrc < 0 && errno == EINTR);
-    return (wrc == pid) ? status : -1;
+    return reap_process_group(pid, cancelled, control);
 }
 
 // Fallback for formats miniaudio's built-in decoders don't cover — Opus
@@ -367,6 +313,7 @@ static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPc
 
     int out_pipe[2];
     if (pipe(out_pipe) != 0) {
+        pcm.set_error(ErrorCode::SYS900, "failed to create ffmpeg decode pipe");
         pcm.decode_failed.store(true);
         pcm.decode_done.store(true);
         return;
@@ -380,14 +327,21 @@ static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPc
     posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_addclose(&actions, out_pipe[1]);
 
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&attr, 0);
+
     const char* argv[] = {"sh", "-c", cmd.c_str(), nullptr};
     pid_t pid = -1;
-    int rc = posix_spawnp(&pid, "sh", &actions, nullptr, const_cast<char* const*>(argv), environ);
+    int rc = posix_spawnp(&pid, "sh", &actions, &attr, const_cast<char* const*>(argv), environ);
+    posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     close(out_pipe[1]);
 
     if (rc != 0) {
         close(out_pipe[0]);
+        pcm.set_error(ErrorCode::DEC202, "failed to spawn ffmpeg decoder");
         pcm.decode_failed.store(true);
         pcm.decode_done.store(true);
         return;
@@ -396,11 +350,11 @@ static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPc
     bool cancelled = false;
     if (control) {
         std::lock_guard<std::mutex> lk(control->pid_mutex);
+        control->active_pid = pid;
         if (control->is_cancelled()) {
             cancelled = true;
-            ::kill(pid, SIGTERM);
+            if (::kill(-pid, SIGTERM) != 0) ::kill(pid, SIGTERM);
         }
-        control->active_pid = pid;
     }
 
     char carry[sizeof(float) - 1];
@@ -457,6 +411,9 @@ static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPc
     int status = wait_and_reap_child(pid, cancelled, control);
     if (!cancelled && !(status >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) &&
         pcm.available.load() == 0) {
+        if (pcm.error_code.load(std::memory_order_relaxed) == ErrorCode::None) {
+            pcm.set_error(ErrorCode::DEC200, "audio file is corrupted, unreadable, or empty");
+        }
         pcm.decode_failed.store(true);
     }
     pcm.decode_done.store(true);
@@ -468,6 +425,9 @@ void stream_decode_ffmpeg(const fs::path& file_path, StreamingPcm& pcm,
     if (stream_decode_miniaudio(file_path, pcm, on_chunk, control)) {
         pcm.decode_done.store(true);
         if (pcm.available.load() == 0 && !(control && control->is_cancelled())) {
+            if (pcm.error_code.load(std::memory_order_relaxed) == ErrorCode::None) {
+                pcm.set_error(ErrorCode::DEC200, "audio file is corrupted, unreadable, or empty");
+            }
             pcm.decode_failed.store(true);
         }
         return;

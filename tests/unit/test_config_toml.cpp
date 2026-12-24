@@ -14,6 +14,9 @@ using namespace mousiki_test;
 int main() {
     std::setlocale(LC_ALL, "C");
     std::setlocale(LC_NUMERIC, "C");
+    EnvUnsetGuard xdg_cfg("XDG_CONFIG_HOME");
+    EnvUnsetGuard xdg_cache("XDG_CACHE_HOME");
+    EnvUnsetGuard xdg_data("XDG_DATA_HOME");
 
     Suite suite("ConfigTOML");
 

@@ -1,41 +1,51 @@
 #pragma once
+#include <atomic>
+#include <mutex>
 #include <string>
+#include <sys/types.h>
 
 namespace muisc {
+
+// Cooperative cancellation handle for subprocesses spawned via run_capture()
+// and stream_decode_ffmpeg(). Children run in their own process group
+// (POSIX_SPAWN_SETPGROUP) so cancelling terminates both `sh` and its child
+// (e.g. ffprobe / ffmpeg). `pid_mutex` serializes signalling and reaping so
+// PID reuse cannot occur.
+struct ProcessControl {
+    std::atomic<bool> cancel{false};
+    std::mutex pid_mutex;
+    pid_t active_pid = -1;
+
+    void request_cancel();
+    void reset() { cancel.store(false, std::memory_order_release); }
+    bool is_cancelled() const { return cancel.load(std::memory_order_acquire); }
+};
 
 struct ProcResult {
     std::string out;   // combined stdout (stderr redirected away unless merge_stderr=true)
     int exit_code = -1;
-    bool ok() const { return exit_code == 0; }
+    bool cancelled = false;
+    bool ok() const { return exit_code == 0 && !cancelled; }
 };
 
 // Runs `cmd` through the shell and captures stdout. Caller is responsible
 // for shell-quoting any interpolated arguments (see shell_quote()).
-ProcResult run_capture(const std::string& cmd, bool merge_stderr = false);
+// If `ctrl` is non-null, cancelling `ctrl` terminates the child process group
+// and reaps it before returning.
+ProcResult run_capture(const std::string& cmd, bool merge_stderr = false,
+                       ProcessControl* ctrl = nullptr);
 
 // Wraps a string in single quotes, safely escaping any embedded quotes,
 // so it can be dropped into a shell command line.
 std::string shell_quote(const std::string& s);
 
-// Resolves the yt-dlp binary to actually invoke -- already shell-quoted,
-// ready to drop straight into a command string (e.g. `ytdlp_binary() +
-// " -4 --no-warnings ..."`).
-//
-// Prefers mousiki's own bundled standalone binary at
-// $HOME/.local/share/mousiki/bin/yt-dlp (see setup.sh, which downloads
-// it directly from yt-dlp's GitHub releases) over anything found via
-// PATH. That standalone build has no Python dependency of its own at
-// all -- it's a self-contained PyInstaller executable -- which is the
-// actual point: users no longer need a working pip/pip3/pipx to get a
-// functioning yt-dlp, which had been the single biggest source of setup
-// friction.
-//
-// Falls back to the bare "yt-dlp" command (relying on PATH) when the
-// bundled download doesn't apply -- chiefly Termux, which installs its
-// own yt-dlp via `pkg install yt-dlp` instead (a standalone
-// glibc-linked Linux PyInstaller binary won't run under Termux's bionic
-// libc/proot environment anyway), or a manual yt-dlp install someone
-// already has on PATH during development/testing.
+// Resolves the yt-dlp binary to invoke -- already shell-quoted.
+// Prefers $MOUSIKI_YTDLP_PATH, then $XDG_DATA_HOME/mousiki/bin/yt-dlp
+// (falling back to $HOME/.local/share/mousiki/bin/yt-dlp), then PATH.
 std::string ytdlp_binary();
+
+// Shared helper to terminate (SIGTERM -> bounded wait -> SIGKILL) and reap
+// a spawned child process group without PID-reuse races.
+int reap_process_group(pid_t pid, bool cancel_now, ProcessControl* ctrl);
 
 } // namespace muisc

@@ -8,6 +8,7 @@
 #include <sys/types.h>
 #include <vector>
 #include "backend/audio_pipeline/streaming_pcm.h"
+#include "common/process_util.h"
 
 namespace muisc {
 
@@ -82,17 +83,9 @@ private:
     std::vector<float> raw_rms_;
 };
 
-// Cooperative cancellation handle for stream_decode_ffmpeg() and its
-// fallback ffmpeg subprocess so shutdown or track switches terminate and
-// reap the child process cleanly without PID-reuse races.
-struct DecodeControl {
-    std::atomic<bool> cancel{false};
-    std::mutex pid_mutex;
-    pid_t active_pid = -1;
-
-    void request_cancel();
-    bool is_cancelled() const { return cancel.load(std::memory_order_acquire); }
-};
+// Alias retained for clarity; backed by shared ProcessControl (process-group
+// tracked, POSIX_SPAWN_SETPGROUP, SIGTERM -> wait -> SIGKILL + waitpid).
+using DecodeControl = ProcessControl;
 
 // Decodes into `pcm` as data becomes available (miniaudio first, ffmpeg
 // fallback for Opus/WebM/etc.). Runs on the calling thread until done or

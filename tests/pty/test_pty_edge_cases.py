@@ -41,6 +41,9 @@ def run_pty(bin_path, home_dir, rows=24, cols=80, env_overrides=None,
             sig_tstp_cont=False):
     env = os.environ.copy()
     env["HOME"] = home_dir
+    env["XDG_CONFIG_HOME"] = os.path.join(home_dir, ".config")
+    env["XDG_CACHE_HOME"] = os.path.join(home_dir, ".cache")
+    env["XDG_DATA_HOME"] = os.path.join(home_dir, ".local", "share")
     env["TERM"] = "xterm-256color"
     env["http_proxy"] = "http://127.0.0.1:1"
     env["https_proxy"] = "http://127.0.0.1:1"

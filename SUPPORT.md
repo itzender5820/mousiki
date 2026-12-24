@@ -10,7 +10,7 @@
   - `900+` — Internal bugs
 - **Message rule:** State what happened + why (if known) + what to do. Use placeholders like `{file}`; never expose raw paths or secrets in user-facing messages.
 
-> **Implementation note:** Current source code emits free-form status and console log strings; systematic `MSK-*` emission is tracked in [KNOWN-ISSUES.md](KNOWN-ISSUES.md) (`KI-12`).
+> **Implementation note:** Error codes are centralized in `src/common/error_codes.h` and emitted across playback, decode, storage, network/lyrics, audio output, and configuration paths.
 
 ---
 
@@ -35,6 +35,7 @@
 | `DEC200` | `{file}` is corrupted or empty (0 bytes). |
 | `DEC201` | Unsupported sample rate or bit depth: `{rate}`. |
 | `DEC202` | Codec `{codec}` is missing on this device. |
+| `DEC203` | PCM buffer exceeded maximum safety limit. |
 
 ### FIL — Files / Storage
 | Code | Message |

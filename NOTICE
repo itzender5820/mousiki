@@ -20,6 +20,14 @@ SPDX-License-Identifier: BSD-3-Clause
 The applicable license text is available in:
 "LICENSES/BSD-3-Clause"
 -------------------------------------------------------
+2. miniaudio (v0.11.25)                 ---  dependency
+-------------------------------------------------------
+Copyright (c) David Reid (mackron@gmail.com).
+miniaudio is dual-licensed under your choice of Public
+Domain (Unlicense) or MIT-0 (MIT No Attribution).
+SPDX-License-Identifier: Unlicense OR MIT-0
+Website: https://miniaud.io
+-------------------------------------------------------
 End of attribution notices.
 =======================================================
 

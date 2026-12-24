@@ -5,6 +5,7 @@
 namespace muisc {
 
 namespace fs = std::filesystem;
+struct ProcessControl;
 
 struct TrackMetadata {
     std::string name;
@@ -25,7 +26,7 @@ struct TrackMetadata {
 // Fast, narrow probe for just the duration (used to render the mm:ss
 // column in file lists without paying for a full metadata probe per row).
 // Returns -1 on failure.
-double probe_duration_seconds(const fs::path& file);
+double probe_duration_seconds(const fs::path& file, ProcessControl* ctrl = nullptr);
 
 // One ffprobe call for both duration and the real artist tag — used to
 // populate the file list's Artist column properly instead of guessing
@@ -34,9 +35,10 @@ struct RowMeta {
     std::string artist; // empty if untagged
     double duration_sec = -1.0;
 };
-RowMeta probe_row_meta(const fs::path& file);
+RowMeta probe_row_meta(const fs::path& file, ProcessControl* ctrl = nullptr);
 
 TrackMetadata probe_metadata(const fs::path& file, const std::string& fallback_name,
-                              const std::string& fallback_artist, const std::string& location_label);
+                              const std::string& fallback_artist, const std::string& location_label,
+                              ProcessControl* ctrl = nullptr);
 
 } // namespace muisc

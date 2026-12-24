@@ -17,6 +17,9 @@
 #include "backend/audio_pipeline/native_duration.h"
 #include "backend/online_music/online_source.h"
 #include "backend/audio_pipeline/player.h"
+#include "common/error_codes.h"
+#include "common/lru_cache.h"
+#include "common/process_util.h"
 #include "common/settings.h"
 #include "backend/snapshot/snapshot.h"
 #include "frontend/visualizer/sphere_visualizer.h"
@@ -41,6 +44,7 @@ struct QueueItem {
 };
 
 class App {
+    friend struct AppTestAccess;
 public:
     App();
     ~App();
@@ -127,10 +131,16 @@ private:
     int list_visible_rows_ = kListVisibleRows;
     std::string clamp_output_rows(const std::string& frame, int term_rows) const;
 
+    static constexpr size_t kRowMetaCacheCapacity = 16384;
     mutable std::mutex row_meta_mutex_;
-    std::unordered_map<std::string, RowMeta> row_meta_cache_;
+    mutable LruCache<std::string, RowMeta> row_meta_cache_{kRowMetaCacheCapacity};
+    std::mutex row_meta_lifecycle_mutex_;
+    std::thread row_meta_thread_;
+    ProcessControl row_meta_ctrl_;
     std::atomic<bool> row_meta_resolver_started_{false};
     void launch_row_meta_resolver();
+    void stop_row_meta_resolver();
+    std::vector<std::string> runtime_scan_paths(bool include_cache = false) const;
 
     struct PendingLoad {
         bool success = false;
@@ -171,6 +181,7 @@ private:
     PendingLoad pending_handoff_;
     std::string handoff_missing_title_;
     std::thread handoff_thread_;
+    ProcessControl handoff_ctrl_;
 
     std::thread startup_scan_thread_;
     std::mutex startup_mutex_;
@@ -219,11 +230,28 @@ private:
     mutable std::chrono::steady_clock::time_point lyrics_status_shown_at_;
     mutable double viz_dt_ = 0.08;
 
-    // --- lyrics (background-fetched) ---
+    // --- lyrics (background-fetched, dedicated joinable worker) ---
+    struct LyricsRequest {
+        std::string title;
+        std::string artist;
+        fs::path path;
+        bool force_network = false;
+        int epoch = 0;
+        std::shared_ptr<std::atomic<bool>> cancel;
+    };
     mutable std::mutex lyrics_mutex_;
     mutable LyricsResult lyrics_result_;
     std::atomic<bool> lyrics_ready_{false};
     std::atomic<int> lyrics_epoch_{0};
+    std::mutex lyrics_req_mutex_;
+    std::condition_variable lyrics_cv_;
+    std::thread lyrics_worker_thread_;
+    bool lyrics_worker_stop_ = false;
+    bool lyrics_has_pending_ = false;
+    LyricsRequest lyrics_pending_req_;
+    std::shared_ptr<std::atomic<bool>> lyrics_active_cancel_;
+    void lyrics_worker_loop();
+    void stop_lyrics_worker();
     void launch_lyrics_fetch(std::string title, std::string artist, fs::path path, bool force_network = false);
 
     std::string status_line_;
@@ -397,6 +425,7 @@ private:
 
     // --- async track loading ---
     std::thread load_thread_;
+    ProcessControl load_ctrl_;
     std::mutex load_mutex_;
     std::atomic<bool> load_ready_{false};
     std::atomic<bool> load_in_progress_{false};
@@ -434,6 +463,7 @@ private:
                             int handoff_gen_match = -1);
     void request_decode_cancel();
     void stop_decode_thread();
+    void shutdown_workers();
 
     PendingLoad pending_load_;
     void launch_load_async(fs::path local_path, std::string title, std::string artist,
@@ -442,14 +472,27 @@ private:
     static void write_load_timing_log(const std::string& title, bool is_local, double t_resolve,
                                        double t_probe, double t_total, const std::string& error);
 
-    // --- incremental / deferred mini-waveform pass ---
+    // --- incremental / deferred mini-waveform pass (dedicated joinable worker) ---
+    struct WaveformRequest {
+        std::shared_ptr<StreamingPcm> pcm;
+        bool smooth = true;
+        int epoch = 0;
+    };
     std::mutex waveform_mutex_;
     std::atomic<bool> waveform_pending_ready_{false};
-    std::atomic<int> waveform_epoch_{0}; // incremented on new load or recompute; stale threads discard
+    std::atomic<int> waveform_epoch_{0}; // incremented on new load or recompute; stale work discards
     std::vector<float> pending_waveform_envelope_;
     float pending_waveform_fraction_ = 0.0f;
     int pending_waveform_epoch_ = 0;
     std::shared_ptr<StreamingPcm> pending_waveform_pcm_;
+    std::mutex waveform_req_mutex_;
+    std::condition_variable waveform_cv_;
+    std::thread waveform_thread_;
+    bool waveform_worker_stop_ = false;
+    bool waveform_has_pending_ = false;
+    WaveformRequest waveform_pending_req_;
+    void waveform_worker_loop();
+    void stop_waveform_worker();
     void publish_waveform_update(const std::shared_ptr<StreamingPcm>& pcm, int epoch,
                                  std::vector<float> envelope, float decoded_fraction);
     void reset_waveform_state();
@@ -474,6 +517,10 @@ private:
     // class of bug (a mis-sized pad on one row used to bleed into
     // whatever the next escape code was).
     Settings settings_;
+    Settings settings_backup_;
+    bool settings_dirty_ = false;
+    bool settings_backup_valid_ = false;
+    bool settings_session_dirty_ = false;
     static constexpr int kSettingsTabCount = 5; // Colors, On/Off, Animation, Reference, About App
     int settings_tab_ = 0;
     int settings_row_ = 0;   // resets to 0 on every tab switch
@@ -499,6 +546,7 @@ private:
     // live in app.cpp, right before build_settings_screen(). Every overlay
     // now sizes off term_rows_ directly instead.)
     void build_settings_screen(std::ostringstream& frame, int W, int player_h) const;
+    void open_settings();
     void handle_settings_key(int key);
 
     // Max row count per tab (set in build_settings_screen)

@@ -1,16 +1,32 @@
 #include "quickstart_cache.h"
+#include "common/error_codes.h"
+#include "common/xdg_paths.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <sys/stat.h>
 
 namespace muisc {
 
 namespace {
+
+std::mutex g_qs_err_mutex;
+std::string g_qs_last_err;
+
+void set_qs_err(ErrorCode code, const std::string& detail = "") {
+    std::lock_guard<std::mutex> lk(g_qs_err_mutex);
+    g_qs_last_err = format_error(code, detail);
+}
+
+void clear_qs_err() {
+    std::lock_guard<std::mutex> lk(g_qs_err_mutex);
+    g_qs_last_err.clear();
+}
 
 constexpr const char* kMagicHeader = "MSK-QS-1";
 constexpr char kClipMagic[8] = {'M', 'S', 'K', 'Q', 'S', 'P', 'C', '1'};
@@ -170,10 +186,13 @@ std::vector<std::string> split_tabs(const std::string& line) {
 
 } // namespace
 
+std::string last_quickstart_error() {
+    std::lock_guard<std::mutex> lk(g_qs_err_mutex);
+    return g_qs_last_err;
+}
+
 fs::path quickstart_cache_path() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
-    return base / ".cache" / "mousiki" / "quickstart" / "data.cache";
+    return xdg_cache_dir() / "quickstart" / "data.cache";
 }
 
 bool stat_file_sig(const fs::path& path, uint64_t& size_out, int64_t& mtime_out) {
@@ -248,10 +267,12 @@ bool load_quickstart_cache(std::vector<QuickstartEntry>& out) {
 }
 
 bool save_quickstart_cache(const std::vector<QuickstartEntry>& entries) {
+    clear_qs_err();
     fs::path p = quickstart_cache_path();
     std::error_code ec;
     fs::create_directories(p.parent_path(), ec);
     if (ec) {
+        set_qs_err(ErrorCode::FIL100, "cannot create quickstart cache directory: " + ec.message());
         return false;
     }
 
@@ -276,11 +297,15 @@ bool save_quickstart_cache(const std::vector<QuickstartEntry>& entries) {
 
     std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
     if (!out.is_open()) {
+        set_qs_err(ErrorCode::FIL100, "cannot write quickstart cache file");
         return false;
     }
     out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
     out.close();
     if (!out) {
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
+        set_qs_err(ErrorCode::FIL101, "failed flushing quickstart cache file");
         return false;
     }
 
@@ -305,21 +330,22 @@ bool save_quickstart_cache(const std::vector<QuickstartEntry>& entries) {
 }
 
 fs::path quickstart_clip_path() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
-    return base / ".cache" / "mousiki" / "quickstart" / "resume_clip.bin";
+    return xdg_cache_dir() / "quickstart" / "resume_clip.bin";
 }
 
 bool save_quickstart_clip(const QuickstartClip& clip) {
+    clear_qs_err();
     if (clip.samples.empty() || clip.sample_rate <= 0 || clip.sample_rate > 192000 ||
         !std::isfinite(clip.start_sec) || clip.start_sec < 0.0 ||
         clip.samples.size() > kMaxClipSamples) {
+        set_qs_err(ErrorCode::SYS903, "invalid quickstart clip parameters");
         return false;
     }
     fs::path p = quickstart_clip_path();
     std::error_code ec;
     fs::create_directories(p.parent_path(), ec);
     if (ec) {
+        set_qs_err(ErrorCode::FIL100, "cannot create quickstart clip directory: " + ec.message());
         return false;
     }
 
@@ -327,6 +353,7 @@ bool save_quickstart_clip(const QuickstartClip& clip) {
     tmp += ".tmp";
     std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
     if (!out.is_open()) {
+        set_qs_err(ErrorCode::FIL100, "cannot write quickstart clip file");
         return false;
     }
 
@@ -353,6 +380,7 @@ bool save_quickstart_clip(const QuickstartClip& clip) {
     out.close();
     if (!out) {
         fs::remove(tmp, ec);
+        set_qs_err(ErrorCode::FIL101, "failed flushing quickstart clip file");
         return false;
     }
 
@@ -380,6 +408,7 @@ bool load_quickstart_clip(QuickstartClip& out) {
 
     char magic[sizeof(kClipMagic)]{};
     if (!in.read(magic, sizeof(magic)) || std::memcmp(magic, kClipMagic, sizeof(magic)) != 0) {
+        set_qs_err(ErrorCode::DEC200, "resume clip header is missing or corrupted");
         return false;
     }
 

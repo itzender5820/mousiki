@@ -3,12 +3,9 @@
 
 // Compile-time platform audio backend selection.
 //
-// ffplay/SDL handles the actual speaker output for song playback (see
-// player.h). This context exists for anything *we* touch the audio
-// subsystem for directly — right now that's just decoding cached files
-// for the waveform (via ma_decoder, which doesn't need a device context),
-// but it's wired up so a future native playback/mixer path can reuse it
-// without re-deriving the per-platform backend list.
+// Player outputs audio directly through miniaudio using the platform backend
+// selected here (see player.h), and ma_decoder handles in-process decoding
+// for formats miniaudio supports directly.
 //
 //   Linux   -> PulseAudio/ALSA (PipeWire intercepts both via its
 //              pipewire-pulse / pipewire-alsa compatibility shims — there

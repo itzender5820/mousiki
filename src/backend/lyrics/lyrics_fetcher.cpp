@@ -1,4 +1,5 @@
 #include "lyrics_fetcher.h"
+#include "common/error_codes.h"
 #include "common/text_sanitizer/text_sanitizer.h"
 #include "common/logging/console_log.h"
 #include "backend/networking/http_client.h"
@@ -197,9 +198,11 @@ static std::string lrc_timestamp(double sec, char open, char close) {
 
 static bool try_better_lyrics(const std::string& song, const std::string& artist,
                                std::string& out_raw, bool& out_is_ttml,
-                               bool& out_enhanced, std::string& err) {
+                               bool& out_enhanced, std::string& err,
+                               const std::atomic<bool>* cancel_flag) {
     std::string body;
-    bool ok = http_get("https://lyrics-api.boidu.dev/getLyrics", {{"s", song}, {"a", artist}}, body, err);
+    bool ok = http_get("https://lyrics-api.boidu.dev/getLyrics", {{"s", song}, {"a", artist}},
+                       body, err, 10, cancel_flag);
     ConsoleLog::instance().log_command(
         "GET https://lyrics-api.boidu.dev/getLyrics?s=" + song + "&a=" + artist,
         ok ? ("received " + std::to_string(body.size()) + " bytes") : ("failed: " + err),
@@ -349,26 +352,41 @@ static std::string krc_to_enhanced_lrc(const std::string& krc_plain) {
     return result;
 }
 
-static bool try_kugou(const std::string& song, const std::string& artist, std::string& out_lrc, std::string& err) {
+std::string build_kugou_search_url(const std::string& song, const std::string& artist) {
     std::string query = artist.empty() ? song : (artist + " " + song);
+    return build_url("https://lyrics.kugou.com/search",
+                     {{"ver", "1"}, {"man", "yes"}, {"client", "pc"}, {"keyword", query}});
+}
+
+std::string build_kugou_download_url(const std::string& lyric_id, const std::string& access_key) {
+    return build_url("https://lyrics.kugou.com/download",
+                     {{"ver", "1"}, {"client", "pc"}, {"id", lyric_id}, {"accesskey", access_key},
+                      {"fmt", "krc"}, {"charset", "utf8"}});
+}
+
+static bool try_kugou(const std::string& song, const std::string& artist,
+                      std::string& out_lrc, std::string& err,
+                      const std::atomic<bool>* cancel_flag) {
+    std::string query = artist.empty() ? song : (artist + " " + song);
+    std::string search_url = build_kugou_search_url(song, artist);
 
     std::string search_body;
-    bool ok = http_get("http://lyrics.kugou.com/search",
+    bool ok = http_get("https://lyrics.kugou.com/search",
                         {{"ver", "1"}, {"man", "yes"}, {"client", "pc"}, {"keyword", query}},
-                        search_body, err);
+                        search_body, err, 10, cancel_flag);
     ConsoleLog::instance().log_command(
-        "GET http://lyrics.kugou.com/search?keyword=" + query,
+        "GET " + search_url,
         ok ? ("received " + std::to_string(search_body.size()) + " bytes") : ("failed: " + err), ok ? 0 : 1);
     if (!ok) return false;
 
     tinyjson::Value root;
     if (!tinyjson::parse(search_body, root) || root.type != tinyjson::Type::Object) {
-        err = "KuGou: malformed search response";
+        err = format_error(ErrorCode::LYR001, "KuGou: malformed search response");
         return false;
     }
     const tinyjson::Value* candidates = root.find("candidates");
     if (!candidates || candidates->type != tinyjson::Type::Array || candidates->arr.empty()) {
-        err = "KuGou: no candidate tracks found";
+        err = format_error(ErrorCode::LYR001, "KuGou: no candidate tracks found");
         return false;
     }
 
@@ -378,49 +396,53 @@ static bool try_kugou(const std::string& song, const std::string& artist, std::s
     std::string lyric_id = selected.find("id") ? selected.find("id")->as_string() : "";
     std::string access_key = selected.find("accesskey") ? selected.find("accesskey")->as_string() : "";
     if (lyric_id.empty()) {
-        err = "KuGou: top candidate missing an id";
+        err = format_error(ErrorCode::LYR001, "KuGou: top candidate missing an id");
         return false;
     }
 
+    std::string dl_url = build_kugou_download_url(lyric_id, access_key);
     std::string dl_body;
-    ok = http_get("http://lyrics.kugou.com/download",
+    ok = http_get("https://lyrics.kugou.com/download",
                    {{"ver", "1"}, {"client", "pc"}, {"id", lyric_id}, {"accesskey", access_key},
                     {"fmt", "krc"}, {"charset", "utf8"}},
-                   dl_body, err);
+                   dl_body, err, 10, cancel_flag);
     ConsoleLog::instance().log_command(
-        "GET http://lyrics.kugou.com/download?id=" + lyric_id,
+        "GET " + dl_url,
         ok ? ("received " + std::to_string(dl_body.size()) + " bytes") : ("failed: " + err), ok ? 0 : 1);
     if (!ok) return false;
 
     tinyjson::Value dl_root;
     if (!tinyjson::parse(dl_body, dl_root) || dl_root.type != tinyjson::Type::Object) {
-        err = "KuGou: malformed download response";
+        err = format_error(ErrorCode::LYR001, "KuGou: malformed download response");
         return false;
     }
     const tinyjson::Value* content = dl_root.find("content");
     if (!content || content->type != tinyjson::Type::String || content->str.empty()) {
-        err = "KuGou: download response missing content";
+        err = format_error(ErrorCode::LYR001, "KuGou: download response missing content");
         return false;
     }
 
     std::string krc_plain = decrypt_krc(content->str);
     if (krc_plain.empty()) {
-        err = "KuGou: KRC decrypt/decompress failed";
+        err = format_error(ErrorCode::LYR001, "KuGou: KRC decrypt/decompress failed");
         return false;
     }
 
     std::string enhanced = krc_to_enhanced_lrc(krc_plain);
     if (enhanced.empty()) {
-        err = "KuGou: KRC had no usable lines";
+        err = format_error(ErrorCode::LYR001, "KuGou: KRC had no usable lines");
         return false;
     }
     out_lrc = enhanced;
     return true;
 }
 
-static bool try_lrclib(const std::string& song, const std::string& artist, std::string& out_lrc, std::string& err) {
+static bool try_lrclib(const std::string& song, const std::string& artist,
+                       std::string& out_lrc, std::string& err,
+                       const std::atomic<bool>* cancel_flag) {
     std::string body;
-    bool ok = http_get("https://lrclib.net/api/get", {{"track_name", song}, {"artist_name", artist}}, body, err);
+    bool ok = http_get("https://lrclib.net/api/get", {{"track_name", song}, {"artist_name", artist}},
+                       body, err, 10, cancel_flag);
     ConsoleLog::instance().log_command(
         "GET https://lrclib.net/api/get?track_name=" + song + "&artist_name=" + artist,
         ok ? ("received " + std::to_string(body.size()) + " bytes") : ("failed: " + err),
@@ -428,7 +450,7 @@ static bool try_lrclib(const std::string& song, const std::string& artist, std::
     if (!ok) return false;
     std::string synced;
     if (!json_get_string(body, "syncedLyrics", synced) || synced.empty()) {
-        err = "LRCLIB has no synchronized lyrics";
+        err = format_error(ErrorCode::LYR001, "LRCLIB has no synchronized lyrics");
         return false;
     }
     out_lrc = synced;
@@ -437,27 +459,46 @@ static bool try_lrclib(const std::string& song, const std::string& artist, std::
 
 static bool fetch_from_apis(const std::string& song, const std::string& artist,
                              std::string& out_raw, bool& out_is_ttml,
-                             bool& out_enhanced, std::string& out_source) {
+                             bool& out_enhanced, std::string& out_source,
+                             std::string& last_err,
+                             const std::atomic<bool>* cancel_flag) {
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+        last_err = format_error(ErrorCode::NET003, "lyrics fetch cancelled");
+        return false;
+    }
     std::string err;
-    if (try_better_lyrics(song, artist, out_raw, out_is_ttml, out_enhanced, err)) {
+    if (try_better_lyrics(song, artist, out_raw, out_is_ttml, out_enhanced, err, cancel_flag)) {
         out_source = "better-lyrics";
         return true;
     }
+    if (!err.empty()) last_err = err;
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+        last_err = format_error(ErrorCode::NET003, "lyrics fetch cancelled");
+        return false;
+    }
+    err.clear();
     // KuGou sits between the two: word-level (like Better Lyrics) when it
     // has data, tried before falling all the way back to LRCLIB's
     // line-synced-only.
-    if (try_kugou(song, artist, out_raw, err)) {
+    if (try_kugou(song, artist, out_raw, err, cancel_flag)) {
         out_is_ttml = false;
         out_enhanced = true;
         out_source = "kugou";
         return true;
     }
-    if (try_lrclib(song, artist, out_raw, err)) {
+    if (!err.empty()) last_err = err;
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+        last_err = format_error(ErrorCode::NET003, "lyrics fetch cancelled");
+        return false;
+    }
+    err.clear();
+    if (try_lrclib(song, artist, out_raw, err, cancel_flag)) {
         out_is_ttml = false;
         out_enhanced = false;
         out_source = "lrclib";
         return true;
     }
+    if (!err.empty()) last_err = err;
     return false;
 }
 
@@ -556,8 +597,14 @@ static std::vector<LyricLine> parse_lrc(const std::string& lrc_text, bool enhanc
 }
 
 LyricsResult fetch_synced_lyrics(const std::string& title, const std::string& artist,
-                                  const fs::path& track_path, bool force_network) {
+                                  const fs::path& track_path, bool force_network,
+                                  const std::atomic<bool>* cancel_flag) {
     LyricsResult result;
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+        result.status = LyricsStatus::Error;
+        result.message = format_error(ErrorCode::NET003, "lyrics fetch cancelled");
+        return result;
+    }
 
     // 1) Local sidecar file (<stem>.ttml first, then <stem>.lrc) — no network.
     std::string local_raw;
@@ -593,26 +640,35 @@ LyricsResult fetch_synced_lyrics(const std::string& title, const std::string& ar
 
     // 2) Better Lyrics (raw TTML) -> KuGou (KRC) -> LRCLIB (line-synced LRC).
     std::string clean_title = clean_youtube_title(title);
-    std::string raw, source;
+    std::string raw, source, last_err;
     bool is_ttml = false;
     bool enhanced = false;
-    bool ok = fetch_from_apis(clean_title, artist, raw, is_ttml, enhanced, source);
+    bool ok = fetch_from_apis(clean_title, artist, raw, is_ttml, enhanced, source, last_err, cancel_flag);
 
     // Swapped-title/artist retry for "Artist - Title" video titles.
-    if (!ok && artist.empty()) {
+    if (!ok && artist.empty() && !(cancel_flag && cancel_flag->load(std::memory_order_acquire))) {
         size_t dash = clean_title.find('-');
         if (dash != std::string::npos) {
             std::string part0 = trim_copy(clean_title.substr(0, dash));
             std::string part1 = trim_copy(clean_title.substr(dash + 1));
             if (!part0.empty() && !part1.empty()) {
-                ok = fetch_from_apis(part1, part0, raw, is_ttml, enhanced, source);
+                ok = fetch_from_apis(part1, part0, raw, is_ttml, enhanced, source, last_err, cancel_flag);
             }
         }
     }
 
     if (!ok) {
-        result.status = LyricsStatus::NotFound;
-        result.message = "no lyrics found for \"" + title + "\"";
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            result.status = LyricsStatus::Error;
+            result.message = format_error(ErrorCode::NET003, "lyrics fetch cancelled");
+        } else {
+            result.status = LyricsStatus::NotFound;
+            std::string detail = "no lyrics found for \"" + title + "\"";
+            if (last_err.rfind("MSK-NET", 0) == 0 || last_err.rfind("MSK-STR", 0) == 0) {
+                detail += " (" + last_err + ")";
+            }
+            result.message = format_error(ErrorCode::LYR001, detail);
+        }
         return result;
     }
 

@@ -13,11 +13,11 @@ static std::string to_upper(std::string s) {
     return s;
 }
 
-double probe_duration_seconds(const fs::path& file) {
+double probe_duration_seconds(const fs::path& file, ProcessControl* ctrl) {
     std::string cmd = "ffprobe -v error -show_entries format=duration -of csv=p=0 "
                        + shell_quote(file.string());
-    ProcResult r = run_capture(cmd);
-    if (r.out.empty()) return -1.0;
+    ProcResult r = run_capture(cmd, false, ctrl);
+    if (r.cancelled || r.out.empty()) return -1.0;
     try {
         return std::stod(r.out);
     } catch (...) {
@@ -25,12 +25,12 @@ double probe_duration_seconds(const fs::path& file) {
     }
 }
 
-RowMeta probe_row_meta(const fs::path& file) {
+RowMeta probe_row_meta(const fs::path& file, ProcessControl* ctrl) {
     RowMeta rm;
     std::string cmd = "ffprobe -v error -show_entries format=duration:format_tags=artist "
                        "-of default=noprint_wrappers=1 " + shell_quote(file.string());
-    ProcResult r = run_capture(cmd);
-    if (r.out.empty()) return rm;
+    ProcResult r = run_capture(cmd, false, ctrl);
+    if (r.cancelled || r.out.empty()) return rm;
 
     std::istringstream stream(r.out);
     std::string line;
@@ -52,7 +52,8 @@ RowMeta probe_row_meta(const fs::path& file) {
 }
 
 TrackMetadata probe_metadata(const fs::path& file, const std::string& fallback_name,
-                              const std::string& fallback_artist, const std::string& location_label) {
+                              const std::string& fallback_artist, const std::string& location_label,
+                              ProcessControl* ctrl) {
     TrackMetadata md;
     md.name = fallback_name;
     md.artist = fallback_artist.empty() ? "-" : fallback_artist;
@@ -71,8 +72,8 @@ TrackMetadata probe_metadata(const fs::path& file, const std::string& fallback_n
     std::string cmd = "ffprobe -v error "
                        "-show_entries format=duration:format_tags=artist,date,title:stream=sample_rate,codec_name "
                        "-of default=noprint_wrappers=1 " + shell_quote(file.string());
-    ProcResult r = run_capture(cmd);
-    if (!r.ok() && r.out.empty()) return md;
+    ProcResult r = run_capture(cmd, false, ctrl);
+    if (r.cancelled || (!r.ok() && r.out.empty())) return md;
 
     std::istringstream stream(r.out);
     std::string line;

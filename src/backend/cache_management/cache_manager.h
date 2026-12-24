@@ -10,8 +10,9 @@ class CacheManager {
 public:
     CacheManager();
 
-    // $HOME/.cache/muisc  (created if missing)
+    // $XDG_CACHE_HOME/mousiki (or $HOME/.cache/mousiki), created if missing
     const fs::path& cache_dir() const { return cache_dir_; }
+    const std::string& last_error() const { return last_error_; }
 
     // Deterministic, filesystem-safe path for a given song title, e.g.
     // "Never Gonna Give You Up" -> ~/.cache/muisc/never_gonna_give_you_up.opus
@@ -25,6 +26,7 @@ public:
 
 private:
     fs::path cache_dir_;
+    std::string last_error_;
 };
 
 } // namespace muisc

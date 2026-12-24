@@ -1,5 +1,6 @@
 #include "snapshot.h"
 #include "common/tiny_json.h"
+#include "common/xdg_paths.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -12,9 +13,7 @@ namespace muisc {
 using namespace tinyjson;
 
 fs::path snapshot_path() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
-    return base / ".cache" / "mousiki" / "snapshot" / "snapshot.json";
+    return xdg_cache_dir() / "snapshot" / "snapshot.json";
 }
 
 static Value track_to_json(const SnapshotTrack& t) {

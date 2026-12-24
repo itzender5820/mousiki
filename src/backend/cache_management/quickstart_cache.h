@@ -18,8 +18,11 @@ struct QuickstartEntry {
     int64_t mtime_sec = 0;
 };
 
-// Path to $HOME/.cache/mousiki/quickstart/data.cache (falls back to ".").
+// Path to $XDG_CACHE_HOME/mousiki/quickstart/data.cache (or $HOME/.cache/...).
 fs::path quickstart_cache_path();
+
+// Last MSK-* diagnostic from quickstart cache/clip operations (empty if none).
+std::string last_quickstart_error();
 
 // Reads cached track entries and durations. Returns false if absent, empty,
 // or header mismatches. Malformed lines are skipped safely.
@@ -52,7 +55,7 @@ struct QuickstartClip {
     std::vector<float> samples; // mono f32 PCM starting at `start_sec`
 };
 
-// Path to $HOME/.cache/mousiki/quickstart/resume_clip.bin.
+// Path to $XDG_CACHE_HOME/mousiki/quickstart/resume_clip.bin (or $HOME/.cache/...).
 fs::path quickstart_clip_path();
 
 // Atomically persists up to 7 seconds of PCM + metadata for instant resume.

@@ -1,11 +1,13 @@
 cmake_minimum_required(VERSION 3.16)
+# Must precede project(): on Android/Termux the toolchain file otherwise
+# pre-populates CMAKE_BUILD_TYPE as RelWithDebInfo before our fallback runs.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Choose the type of build." FORCE)
+endif()
 project(mousiki VERSION 0.1.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE Release)
-endif()
 
 # ---------------------------------------------------------------------------
 # miniaudio.h — vendored in third_party/ (downloaded if missing)
@@ -84,10 +86,10 @@ target_include_directories(mousiki PRIVATE "${CMAKE_SOURCE_DIR}/src" "${MINIAUDI
 #endif()
 #
 # ---------------------------------------------------------------------------
-# Platform-specific audio backend wiring (compile-time selected)
+# Platform-specific audio backend wiring (POSIX compile-time selection)
 # miniaudio auto-detects backends at runtime, but we pin the preferred
 # backend per-platform here so the intended native API is what gets tried
-# first: PipeWire on Linux, WASAPI on Windows, OpenSL ES on Android.
+# first: PulseAudio/ALSA (PipeWire) on Linux, CoreAudio on macOS, OpenSL ES on Android.
 # ---------------------------------------------------------------------------
 find_package(Threads REQUIRED)
 target_link_libraries(mousiki PRIVATE Threads::Threads)
@@ -109,9 +111,6 @@ target_link_libraries(mousiki PRIVATE ZLIB::ZLIB)
 if(ANDROID)
   target_compile_definitions(mousiki PRIVATE MUISC_PLATFORM_ANDROID=1 MA_ENABLE_ONLY_SPECIFIC_BACKENDS=1 MA_ENABLE_OPENSL=1)
   target_link_libraries(mousiki PRIVATE OpenSLES log android)
-elseif(WIN32)
-  target_compile_definitions(mousiki PRIVATE MUISC_PLATFORM_WINDOWS=1 MA_ENABLE_ONLY_SPECIFIC_BACKENDS=1 MA_ENABLE_WASAPI=1)
-  target_link_libraries(mousiki PRIVATE ole32 winmm)
 elseif(APPLE)
   target_compile_definitions(mousiki PRIVATE MUISC_PLATFORM_MACOS=1 MA_ENABLE_ONLY_SPECIFIC_BACKENDS=1 MA_ENABLE_COREAUDIO=1)
   target_link_libraries(mousiki PRIVATE "-framework CoreAudio" "-framework AudioToolbox" "-framework CoreFoundation" "-framework AudioUnit")

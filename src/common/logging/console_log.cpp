@@ -1,4 +1,5 @@
 #include "console_log.h"
+#include "common/xdg_paths.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -12,9 +13,7 @@ namespace muisc {
 namespace fs = std::filesystem;
 
 static fs::path log_dir() {
-    const char* home = std::getenv("HOME");
-    fs::path base = home ? fs::path(home) : fs::path(".");
-    return base / ".cache" / "mousiki" / "logs";
+    return xdg_cache_dir() / "logs";
 }
 
 static std::string now_hms() {

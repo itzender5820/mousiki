@@ -173,6 +173,8 @@ struct Settings {
         auto it = hotkeys.find(action);
         return it != hotkeys.end() ? it->second : "";
     }
+    // Diagnostics recorded during load_settings() (MSK-CFG100 / MSK-CFG101).
+    std::vector<std::string> load_warnings;
 };
 
 const char* play_mode_name(int mode);

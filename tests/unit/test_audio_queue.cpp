@@ -29,20 +29,29 @@ static void push_be64(std::string& b, uint64_t v) {
 int main() {
     Suite suite("AudioQueue");
 
-    suite.run("streaming_pcm_reserve_clamp_and_concurrent_spsc", [](TestResult& r) {
+    suite.run("streaming_pcm_reserve_grow_cap_and_concurrent_spsc", [](TestResult& r) {
         StreamingPcm pcm;
         pcm.reserve_for_seconds(-5.0, 44100);
-        expect(r, pcm.data.capacity() >= 44100UL * 5, "negative duration reserves >=5s floor");
+        expect(r, pcm.capacity() >= 44100UL * 5, "negative duration reserves >=5s floor");
 
-        pcm.reserve_for_seconds(0.0, 44100);
-        const size_t cap = pcm.data.capacity();
-        std::vector<float> big(cap + 1024, 0.5f);
-        pcm.append(big.data(), big.size());
-        expect(r, pcm.data.size() == cap, "append clamps strictly at capacity");
-        expect(r, pcm.capacity_exceeded.load(), "capacity_exceeded diagnostic set");
-        expect(r, pcm.available.load() == cap, "available matches clamped size");
+        // Dynamic growth past duration * 1.25 without dropping samples.
+        StreamingPcm dyn(256 * 1024);
+        dyn.reserve_for_seconds(1.0, 8000);
+        std::vector<float> extra(100000, 0.25f);
+        size_t wrote = dyn.append(extra.data(), extra.size());
+        expect(r, wrote == extra.size() && !dyn.capacity_exceeded.load(),
+               "dynamic growth keeps all samples beyond 1.25x duration");
+        expect(r, dyn.size() == extra.size(), "size tracks all appended frames");
 
-        // Concurrent SPSC producer/consumer sanity check (catches data races under ASan/UBSan)
+        // Hard safety cap triggers explicit MSK-DEC203 error.
+        StreamingPcm capped(8192);
+        std::vector<float> big(12000, 0.5f);
+        size_t w2 = capped.append(big.data(), big.size());
+        expect(r, w2 == 8192 && capped.size() == 8192, "append stops at hard safety cap");
+        expect(r, capped.capacity_exceeded.load(), "capacity_exceeded diagnostic set");
+        expect(r, capped.error_code.load() == ErrorCode::DEC203, "MSK-DEC203 recorded at safety cap");
+
+        // Concurrent SPSC producer/consumer sanity check (catches data races under ASan/TSan).
         StreamingPcm live;
         live.reserve_for_seconds(1.0, 44100);
         std::atomic<bool> bad{false};
@@ -56,7 +65,7 @@ int main() {
         std::thread cons([&]() {
             while (!live.decode_done.load(std::memory_order_acquire)) {
                 size_t n = live.available.load(std::memory_order_acquire);
-                if (n > 0 && live.data[n - 1] != 1.0f) bad.store(true);
+                if (n > 0 && live.sample_at(n - 1) != 1.0f) bad.store(true);
             }
             size_t final_n = live.available.load(std::memory_order_acquire);
             if (final_n != 25600) bad.store(true);

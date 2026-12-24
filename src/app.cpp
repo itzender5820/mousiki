@@ -248,38 +248,38 @@ bool path_has_dir_prefix(const std::string& full_canon, const std::string& dir_c
 
 } // namespace
 
-App::~App() {
+void App::shutdown_workers() {
     shutting_down_.store(true, std::memory_order_release);
     startup_stop_.store(true, std::memory_order_relaxed);
     ++handoff_gen_;
+    ++lyrics_epoch_;
+    ++waveform_epoch_;
+    handoff_ctrl_.request_cancel();
+    load_ctrl_.request_cancel();
     request_decode_cancel();
+    stop_row_meta_resolver();
+    stop_lyrics_worker();
+    stop_waveform_worker();
     if (startup_scan_thread_.joinable()) startup_scan_thread_.join();
     if (handoff_thread_.joinable()) handoff_thread_.join();
     if (load_thread_.joinable()) load_thread_.join();
     stop_decode_thread();
     stop_device_worker();
-    {
-        std::lock_guard<std::mutex> lk(device_mutex_);
-        player_.stop();
-    }
     if (search_thread_.joinable()) search_thread_.join();
     if (bulk_add_thread_.joinable()) bulk_add_thread_.join();
 }
 
+App::~App() {
+    shutdown_workers();
+    std::lock_guard<std::mutex> lk(device_mutex_);
+    player_.stop();
+}
+
 App::App() {
     settings_ = load_settings();
-
-    // Inject the cache directory into local music paths so streamed songs
-    // automatically appear in the local view for seamless offline playback.
-    // save_settings() persists local_music_paths back to config.txt, so
-    // an unconditional push_back() here duplicated the cache dir a little
-    // more every single session (load already-saved copy -> push another
-    // -> save both -> next launch loads two, pushes a third, ...). Only
-    // add it if it isn't already there.
-    std::string cache_dir_str = cache_.cache_dir().string();
-    bool cache_dir_present = std::find(settings_.local_music_paths.begin(), settings_.local_music_paths.end(),
-                                        cache_dir_str) != settings_.local_music_paths.end();
-    if (!cache_dir_present) settings_.local_music_paths.push_back(cache_dir_str);
+    for (const auto& w : settings_.load_warnings) {
+        ConsoleLog::instance().log_basic(w);
+    }
 
     // Load quickstart cache instantly so frame 1 renders without waiting on
     // recursive filesystem scans (especially slow on Android FUSE /sdcard).
@@ -291,17 +291,32 @@ App::App() {
         for (const auto& e : quickstart_entries_) {
             all_local_tracks_.push_back({e.title, fs::path(e.path), e.folder});
             if (e.duration_sec > 0.0 || !e.artist.empty()) {
-                if (row_meta_cache_.size() < 4096) {
-                    row_meta_cache_[e.path] = {e.artist, e.duration_sec};
-                }
+                row_meta_cache_.put(e.path, {e.artist, e.duration_sec});
             }
         }
     }
     local_view_ = all_local_tracks_;
 }
 
+std::vector<std::string> App::runtime_scan_paths(bool include_cache) const {
+    std::vector<std::string> paths = settings_.local_music_paths;
+    if (include_cache) {
+        std::string cache_dir_str = cache_.cache_dir().string();
+        std::string cache_canon = canonical_dir_key(cache_.cache_dir());
+        bool present = false;
+        for (const auto& existing : paths) {
+            if (existing == cache_dir_str || canonical_dir_key(existing) == cache_canon) {
+                present = true;
+                break;
+            }
+        }
+        if (!present) paths.push_back(std::move(cache_dir_str));
+    }
+    return paths;
+}
+
 void App::launch_startup_scan_async() {
-    std::vector<std::string> scan_paths = settings_.local_music_paths;
+    std::vector<std::string> scan_paths = runtime_scan_paths(/*include_cache=*/false);
     std::vector<QuickstartEntry> initial_cache = quickstart_entries_;
     startup_stop_.store(false, std::memory_order_relaxed);
     startup_scan_done_.store(false, std::memory_order_relaxed);
@@ -457,9 +472,7 @@ void App::poll_startup_scan() {
             auto it = idx_map.find(e.path);
             if (it != idx_map.end()) quickstart_entries_[it->second] = e;
             if (e.duration_sec > 0.0 || !e.artist.empty()) {
-                if (row_meta_cache_.size() < 4096 || row_meta_cache_.count(e.path)) {
-                    row_meta_cache_[e.path] = {e.artist, e.duration_sec};
-                }
+                row_meta_cache_.put(e.path, {e.artist, e.duration_sec});
             } else {
                 row_meta_cache_.erase(e.path);
             }
@@ -475,9 +488,7 @@ void App::poll_startup_scan() {
             if (!have.insert(t.path.string()).second) continue;
             all_local_tracks_.push_back(std::move(t));
             if (e.duration_sec > 0.0) {
-                if (row_meta_cache_.size() < 4096) {
-                    row_meta_cache_[e.path] = {e.artist, e.duration_sec};
-                }
+                row_meta_cache_.put(e.path, {e.artist, e.duration_sec});
             }
             quickstart_entries_.push_back(std::move(e));
             ++startup_added_count_;
@@ -544,10 +555,10 @@ void App::persist_quickstart_cache() {
     {
         std::lock_guard<std::mutex> lk(row_meta_mutex_);
         for (auto& e : entries) {
-            auto it = row_meta_cache_.find(e.path);
-            if (it == row_meta_cache_.end()) continue;
-            if (it->second.duration_sec > 0.0) e.duration_sec = it->second.duration_sec;
-            if (!it->second.artist.empty()) e.artist = it->second.artist;
+            RowMeta rm;
+            if (!row_meta_cache_.peek(e.path, rm)) continue;
+            if (rm.duration_sec > 0.0) e.duration_sec = rm.duration_sec;
+            if (!rm.artist.empty()) e.artist = rm.artist;
         }
     }
     save_quickstart_cache(entries);
@@ -559,6 +570,7 @@ double App::current_elapsed_sec() const {
 
 void App::cancel_clip_handoff() {
     ++handoff_gen_;
+    handoff_ctrl_.request_cancel();
     clip_active_ = false;
     clip_base_sec_ = 0.0;
     handoff_in_progress_ = false;
@@ -608,8 +620,7 @@ void App::save_resume_clip() {
     clip.sampling = metadata_.sampling;
     clip.file_size = metadata_.file_size;
     clip.year = metadata_.year;
-    clip.samples.assign(current_pcm_->data.begin() + static_cast<ptrdiff_t>(start_frame),
-                        current_pcm_->data.begin() + static_cast<ptrdiff_t>(start_frame + count));
+    clip.samples = current_pcm_->copy_range(start_frame, count);
     if (save_quickstart_clip(clip)) {
         ConsoleLog::instance().log_basic(
             "quickstart: cached " +
@@ -623,7 +634,6 @@ void App::start_from_quickstart_clip(const QuickstartClip& clip) {
 
     auto clip_pcm = std::make_shared<StreamingPcm>();
     clip_pcm->sample_rate = clip.sample_rate > 0 ? clip.sample_rate : 44100;
-    clip_pcm->data.reserve(clip.samples.size());
     clip_pcm->append(clip.samples.data(), clip.samples.size());
     // Leave decode_done=false so Player emits silence rather than firing
     // finished_ prematurely if the full track takes slightly longer to catch up.
@@ -664,6 +674,7 @@ void App::start_from_quickstart_clip(const QuickstartClip& clip) {
 void App::launch_clip_handoff_async(const QuickstartClip& clip) {
     if (handoff_thread_.joinable()) handoff_thread_.join();
     if (shutting_down_.load(std::memory_order_acquire)) return;
+    handoff_ctrl_.reset();
     int my_gen = handoff_gen_.load();
     handoff_in_progress_ = true;
     handoff_load_ready_.store(false, std::memory_order_relaxed);
@@ -714,7 +725,7 @@ void App::launch_clip_handoff_async(const QuickstartClip& clip) {
         pl.location_label = location;
         pl.is_local = clip.is_local;
         pl.video_id = clip.video_id;
-        pl.metadata = probe_metadata(path, title, artist, location);
+        pl.metadata = probe_metadata(path, title, artist, location, &handoff_ctrl_);
         if (clip.is_local) {
             if (!pl.metadata.name.empty() && pl.metadata.name != "-") pl.title = pl.metadata.name;
             if (!pl.metadata.artist.empty() && pl.metadata.artist != "-") pl.artist = pl.metadata.artist;
@@ -722,7 +733,7 @@ void App::launch_clip_handoff_async(const QuickstartClip& clip) {
         double duration = pl.metadata.duration_sec;
         if (duration <= 0.0) {
             uint32_t native_dur = probe_duration_native(path);
-            duration = native_dur > 0 ? static_cast<double>(native_dur) : probe_duration_seconds(path);
+            duration = native_dur > 0 ? static_cast<double>(native_dur) : probe_duration_seconds(path, &handoff_ctrl_);
         }
         pl.total_sec = duration > 0.0 ? static_cast<size_t>(duration) : static_cast<size_t>(clip.total_sec);
         pl.pcm = std::make_shared<StreamingPcm>();
@@ -754,7 +765,8 @@ void App::handle_missing_handoff_track(const std::string& title, bool after_clip
     const std::string context =
         after_clip ? " to continue after cached intro" : " to resume previous session";
     const std::string msg =
-        "MSK-PLY005: Couldn't find " + label + context + "; switching to the next track.";
+        format_error(ErrorCode::PLY005,
+                     "Couldn't find " + label + context + "; switching to the next track.");
     ConsoleLog::instance().log_basic(msg);
     status_line_ = msg;
 
@@ -980,8 +992,8 @@ std::vector<LocalTrack> App::filter_and_rank_local(const std::string& query) con
         std::string artist = t.folder_artist;
         {
             std::lock_guard<std::mutex> lk(row_meta_mutex_);
-            auto it = row_meta_cache_.find(t.path.string());
-            if (it != row_meta_cache_.end() && !it->second.artist.empty()) artist = it->second.artist;
+            RowMeta rm;
+            if (row_meta_cache_.get(t.path.string(), rm) && !rm.artist.empty()) artist = rm.artist;
         }
         double title_score = fuzzy_score(query, t.title);
         double artist_score = fuzzy_score(query, artist);
@@ -1025,7 +1037,7 @@ void App::rebuild_dir_entries() {
             double total_dur = 0.0;
         };
         std::vector<RootBucket> roots;
-        for (const auto& raw_root : settings_.local_music_paths) {
+        for (const auto& raw_root : runtime_scan_paths(/*include_cache=*/false)) {
             fs::path rp(raw_root);
             std::string rc = canonical_dir_key(rp);
             bool dup = false;
@@ -1053,8 +1065,8 @@ void App::rebuild_dir_entries() {
         for (const auto& t : all_local_tracks_) {
             std::string tc = canonical_dir_key(t.path);
             double dur = -1.0;
-            auto it = row_meta_cache_.find(t.path.string());
-            if (it != row_meta_cache_.end()) dur = it->second.duration_sec;
+            RowMeta rm;
+            if (row_meta_cache_.peek(t.path.string(), rm)) dur = rm.duration_sec;
 
             std::string rel;
             for (auto& r : roots) {
@@ -1103,10 +1115,10 @@ void App::rebuild_dir_entries() {
 
             double dur = -1.0;
             std::string artist = t.folder_artist;
-            auto it = row_meta_cache_.find(t.path.string());
-            if (it != row_meta_cache_.end()) {
-                dur = it->second.duration_sec;
-                if (!it->second.artist.empty()) artist = it->second.artist;
+            RowMeta rm;
+            if (row_meta_cache_.peek(t.path.string(), rm)) {
+                dur = rm.duration_sec;
+                if (!rm.artist.empty()) artist = rm.artist;
             }
 
             size_t slash = rel.find('/');
@@ -1316,6 +1328,7 @@ void App::write_load_timing_log(const std::string& title, bool is_local, double 
 void App::launch_load_async(fs::path local_path, std::string title, std::string artist,
                              std::string location_label, bool is_local, std::string video_id) {
     if (load_thread_.joinable()) load_thread_.join(); // previous job already signaled done, safe to reap
+    load_ctrl_.reset();
     load_in_progress_ = true;
     load_ready_ = false;
     load_stage_ = is_local ? 4 : 1;
@@ -1324,11 +1337,8 @@ void App::launch_load_async(fs::path local_path, std::string title, std::string 
 
     // This thread ONLY resolves (online) and probes metadata/duration —
     // both fast, no full decode. It publishes a result and returns. Full
-    // decode is a SEPARATE, detached thread spawned at the bottom, so
-    // this thread (the one the main loop's next launch_load_async call
-    // will join()) is never blocked waiting on decode — that's what
-    // makes it safe to join from launch_load_async without risking a
-    // freeze if the user switches tracks again quickly.
+    // decode runs on a SEPARATE, cancellable joinable thread spawned at
+    // the bottom, so switching tracks quickly never blocks here.
     load_thread_ = std::thread([this, local_path, title, artist, location_label, is_local, video_id]() {
         using clock = std::chrono::steady_clock;
         auto t_start = clock::now();
@@ -1353,7 +1363,7 @@ void App::launch_load_async(fs::path local_path, std::string title, std::string 
             auto resolved = youtube_.resolve_by_id(video_id, title, artist, &err);
             t_resolve = elapsed_s(t0);
             if (!resolved) {
-                pl.error = "download failed: " + err;
+                pl.error = format_error(ErrorCode::PLY002, "download failed: " + err);
                 write_load_timing_log(title, is_local, t_resolve, 0, elapsed_s(t_start), pl.error);
                 std::lock_guard<std::mutex> lk(load_mutex_);
                 pending_load_ = std::move(pl);
@@ -1368,7 +1378,7 @@ void App::launch_load_async(fs::path local_path, std::string title, std::string 
 
         load_stage_ = 4;
         auto t2 = clock::now();
-        pl.metadata = probe_metadata(path, pl.title, pl.artist, pl.location_label);
+        pl.metadata = probe_metadata(path, pl.title, pl.artist, pl.location_label, &load_ctrl_);
         
         // Ensure lyrics fetch uses the real metadata tags instead of the filename/folder
         if (is_local) {
@@ -1384,19 +1394,19 @@ void App::launch_load_async(fs::path local_path, std::string title, std::string 
         double duration = pl.metadata.duration_sec;
         if (duration <= 0.0) {
             uint32_t native_dur = probe_duration_native(path);
-            duration = native_dur > 0 ? static_cast<double>(native_dur) : probe_duration_seconds(path);
+            duration = native_dur > 0 ? static_cast<double>(native_dur) : probe_duration_seconds(path, &load_ctrl_);
         }
         t_probe = elapsed_s(t2);
         pl.total_sec = duration > 0 ? static_cast<size_t>(duration) : 0;
         if (is_local && (duration > 0.0 || (!pl.metadata.artist.empty() && pl.metadata.artist != "-"))) {
             std::lock_guard<std::mutex> lk(row_meta_mutex_);
             std::string key = path.string();
-            if (row_meta_cache_.size() < 4096 || row_meta_cache_.count(key)) {
-                auto& rm = row_meta_cache_[key];
-                if (duration > 0.0) rm.duration_sec = duration;
-                if (!pl.metadata.artist.empty() && pl.metadata.artist != "-") rm.artist = pl.metadata.artist;
-                quickstart_dirty_.store(true, std::memory_order_relaxed);
-            }
+            RowMeta rm;
+            row_meta_cache_.get(key, rm);
+            if (duration > 0.0) rm.duration_sec = duration;
+            if (!pl.metadata.artist.empty() && pl.metadata.artist != "-") rm.artist = pl.metadata.artist;
+            row_meta_cache_.put(key, std::move(rm));
+            quickstart_dirty_.store(true, std::memory_order_relaxed);
         }
 
         pl.pcm = std::make_shared<StreamingPcm>();
@@ -1411,15 +1421,9 @@ void App::launch_load_async(fs::path local_path, std::string title, std::string 
             load_ready_ = true;
         }
 
-        // Decode continues independently from here — detached because it
-        // may still be running when the user switches to a different
-        // track, and the StreamingPcm it's filling stays alive via the
-        // shared_ptr captured below (and via Player's own reference, if
-        // this track is still the one playing) for exactly as long as it
-        // needs to. Known tradeoff: if the app quits while a decode is
-        // still in flight, that ffmpeg subprocess can be orphaned rather
-        // than cleanly killed — worth fixing with real process-group
-        // tracking later, not a correctness or crash risk today.
+        // Decode runs on a managed, cancellable, joinable worker thread
+        // (start_decode_async) whose subprocess group is terminated and reaped
+        // cleanly on track switch or shutdown.
         std::shared_ptr<StreamingPcm> pcm = pl.pcm;
         fs::path decode_path = path;
         std::string wtitle = pl.title, wartist = pl.artist;
@@ -1434,25 +1438,60 @@ void App::launch_load_async(fs::path local_path, std::string title, std::string 
     });
 }
 
-// Used to block here waiting for the previous track's fetch thread to
-// finish (join()) before starting a new one. That's a real main-thread
-// stall: whenever lyrics aren't quickly available (still mid network-call
-// chain) and the user skips to another track before it resolves,
-// switching songs would hang until the abandoned fetch finished.
-// Detaching instead, with an epoch guard so a late-arriving stale result
-// just gets discarded rather than clobbering the new/retried track's
-// lyrics. Shared by the initial per-track fetch (poll_pending_load) and
-// the manual retry hotkey (handle_key's 'l' case).
-void App::launch_lyrics_fetch(std::string title, std::string artist, fs::path path, bool force_network) {
-    lyrics_ready_ = false;
-    int my_epoch = ++lyrics_epoch_;
-    std::thread([this, title, artist, path, force_network, my_epoch]() {
-        LyricsResult r = fetch_synced_lyrics(title, artist, path, force_network);
+void App::lyrics_worker_loop() {
+    for (;;) {
+        LyricsRequest req;
+        {
+            std::unique_lock<std::mutex> lk(lyrics_req_mutex_);
+            lyrics_cv_.wait(lk, [this]() { return lyrics_worker_stop_ || lyrics_has_pending_; });
+            if (lyrics_worker_stop_) return;
+            req = std::move(lyrics_pending_req_);
+            lyrics_has_pending_ = false;
+            lyrics_active_cancel_ = req.cancel;
+        }
+        if (req.cancel && req.cancel->load(std::memory_order_acquire)) continue;
+        LyricsResult r = fetch_synced_lyrics(req.title, req.artist, req.path,
+                                             req.force_network, req.cancel.get());
+        if (req.cancel && req.cancel->load(std::memory_order_acquire)) continue;
         std::lock_guard<std::mutex> lock(lyrics_mutex_);
-        if (my_epoch != lyrics_epoch_.load()) return; // a newer/retried fetch has since started — discard
+        if (req.epoch != lyrics_epoch_.load(std::memory_order_acquire)) continue;
         lyrics_result_ = std::move(r);
-        lyrics_ready_ = true;
-    }).detach();
+        lyrics_ready_.store(true, std::memory_order_release);
+    }
+}
+
+void App::stop_lyrics_worker() {
+    {
+        std::lock_guard<std::mutex> lk(lyrics_req_mutex_);
+        lyrics_worker_stop_ = true;
+        lyrics_has_pending_ = false;
+        if (lyrics_active_cancel_) lyrics_active_cancel_->store(true, std::memory_order_release);
+        if (lyrics_pending_req_.cancel) lyrics_pending_req_.cancel->store(true, std::memory_order_release);
+        ++lyrics_epoch_;
+    }
+    lyrics_cv_.notify_all();
+    if (lyrics_worker_thread_.joinable()) lyrics_worker_thread_.join();
+}
+
+void App::launch_lyrics_fetch(std::string title, std::string artist, fs::path path, bool force_network) {
+    if (shutting_down_.load(std::memory_order_acquire)) return;
+    lyrics_ready_.store(false, std::memory_order_release);
+    int my_epoch = ++lyrics_epoch_;
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard<std::mutex> lk(lyrics_req_mutex_);
+        if (lyrics_worker_stop_) return;
+        if (lyrics_active_cancel_) lyrics_active_cancel_->store(true, std::memory_order_release);
+        if (lyrics_pending_req_.cancel) lyrics_pending_req_.cancel->store(true, std::memory_order_release);
+        if (!lyrics_worker_thread_.joinable()) {
+            lyrics_worker_thread_ = std::thread(&App::lyrics_worker_loop, this);
+        }
+        lyrics_pending_req_ = LyricsRequest{
+            std::move(title), std::move(artist), std::move(path), force_network, my_epoch, std::move(cancel)
+        };
+        lyrics_has_pending_ = true;
+    }
+    lyrics_cv_.notify_one();
 }
 
 void App::poll_pending_load() {
@@ -1568,7 +1607,7 @@ void App::start_decode_async(fs::path decode_path, std::shared_ptr<StreamingPcm>
                 (handoff_gen_match < 0 || handoff_gen_match == handoff_gen_.load()) &&
                 my_wf_epoch == waveform_epoch_.load()) {
                 auto envelope = WaveformQuantizer::generate_high_res_envelope(
-                    pcm->data, 4096, waveform_smooth);
+                    pcm->snapshot(), 4096, waveform_smooth);
                 publish_waveform_update(pcm, my_wf_epoch, std::move(envelope), 1.0f);
             }
         });
@@ -2387,6 +2426,16 @@ void App::settings_cycle(int dir) {
     if (settings_tab_ == 2 && settings_row_ == 1) recompute_waveform_for_current_track();
 }
 
+void App::open_settings() {
+    settings_backup_ = settings_;
+    settings_backup_valid_ = true;
+    settings_session_dirty_ = false;
+    mode_ = Mode::Settings;
+    settings_tab_ = 0;
+    settings_row_ = 0;
+    settings_col_ = 0;
+}
+
 void App::handle_settings_key(int key) {
     if (mode_ == Mode::ColorEdit) {
         if (key == 27) { mode_ = Mode::Settings; return; } // cancel, discard buffer
@@ -2410,6 +2459,7 @@ void App::handle_settings_key(int key) {
                 }
             }
             settings_commit_edit();
+            settings_session_dirty_ = true;
             status_line_ = key_name.empty() ? "UPDATED" : ("UPDATED " + key_name);
             mode_ = Mode::Settings;
             return;
@@ -2425,11 +2475,38 @@ void App::handle_settings_key(int key) {
         settings_col_ = 0;
         return;
     }
-    // Explicit spec from the user, overriding the reference's own
-    // key semantics for this exact case (reference's 's' saves without
-    // closing; here 's' saves AND exits, Esc/q just exits without saving).
-    if (key == 's' || key == 'S') { save_settings(settings_); status_line_ = "SAVED"; mode_ = Mode::Browse; return; }
+    // Explicit spec: 's' saves AND exits; Esc/q rolls back in-memory edits
+    // and leaves settings_dirty_ untouched.
+    if (key == 's' || key == 'S') {
+        save_settings(settings_);
+        settings_dirty_ = false;
+        settings_session_dirty_ = false;
+        settings_backup_valid_ = false;
+        status_line_ = "SAVED";
+        mode_ = Mode::Browse;
+        return;
+    }
     if (key == 27 || key == 'q' || key == 'Q') {
+        if (settings_backup_valid_) {
+            const bool smooth_changed = (settings_.waveform_smooth != settings_backup_.waveform_smooth);
+            const bool view_changed = (settings_.listing_style != settings_backup_.listing_style) ||
+                                      (settings_.sort_as != settings_backup_.sort_as);
+            settings_ = settings_backup_;
+            settings_backup_valid_ = false;
+            settings_session_dirty_ = false;
+            if (view_changed) {
+                dir_current_path_.clear();
+                dir_history_.clear();
+                if (is_dir_v2_active()) {
+                    rebuild_dir_entries();
+                    selected_ = 0;
+                    scroll_ = 0;
+                } else {
+                    refresh_local_view();
+                }
+            }
+            if (smooth_changed) recompute_waveform_for_current_track();
+        }
         mode_ = Mode::Browse;
         return;
     }
@@ -2634,10 +2711,7 @@ void App::handle_key(int key) {
 
     const std::string action = resolve_hotkey_action(key);
     if (action == "HKeySetting") {
-        mode_ = Mode::Settings;
-        settings_tab_ = 0;
-        settings_row_ = 0;
-        settings_col_ = 0;
+        open_settings();
         return;
     }
     if (action == "HKeySwitchBetweenCards") { // toggle Up/Down + reorder focus between list and queue
@@ -2731,6 +2805,7 @@ void App::handle_key(int key) {
     }
     if (action == "HKeyCyclePlayMode") {
         settings_.play_mode = (settings_.play_mode + 1) % 5;
+        settings_dirty_ = true;
         {
             // Indexed 0=list,1=repeat,2=shuffle,3=stop,4=repeat queue,
             // matching play_mode's own numbering (not cycle order).
@@ -2791,7 +2866,10 @@ void App::handle_key(int key) {
     }
     if (action == "HKeyDownloadStream") {
         if (has_track_) {
-            if (current_path_.string().find(".cache") != std::string::npos || metadata_.location == "youtube") {
+            std::string rel_cache;
+            const bool in_cache_dir = path_has_dir_prefix(
+                canonical_dir_key(current_path_), canonical_dir_key(cache_.cache_dir()), rel_cache);
+            if (in_cache_dir || metadata_.location == "youtube") {
                 std::string dest_dir;
                 if (!settings_.local_music_paths.empty()) {
                     dest_dir = settings_.local_music_paths[0];
@@ -2854,6 +2932,7 @@ void App::handle_key(int key) {
             break;
         case 'w': case 'W': // toggle waveform style (raw/smooth) directly, without going into Settings
             settings_.waveform_smooth = !settings_.waveform_smooth;
+            settings_dirty_ = true;
             recompute_waveform_for_current_track();
             log_event(settings_.waveform_smooth ? "waveform: smooth" : "waveform: raw");
             break;
@@ -2864,6 +2943,7 @@ void App::handle_key(int key) {
             break;
         case 'T': // cycle SortAs (a-z -> z-a -> discovery)
             settings_.sort_as = (settings_.sort_as + 1) % 3;
+            settings_dirty_ = true;
             if (is_dir_v2_active()) {
                 rebuild_dir_entries();
                 selected_ = 0;
@@ -2924,18 +3004,14 @@ void App::ensure_visible_row_meta() {
         std::string key = t.path.string();
         {
             std::lock_guard<std::mutex> lk(row_meta_mutex_);
-            if (row_meta_cache_.count(key)) continue; // already resolved (native path or background sweep)
+            if (row_meta_cache_.contains(key)) continue; // already resolved (native path or background sweep)
         }
         uint32_t dur = probe_duration_native(t.path);
         if (dur > 0) {
             RowMeta rm;
             rm.duration_sec = static_cast<double>(dur);
             std::lock_guard<std::mutex> lk(row_meta_mutex_);
-            // BUG FIX #1: cap the cache so it can't grow proportionally
-            // to an arbitrarily large library (a 50k-track collection
-            // would otherwise accumulate tens of MB that are never freed).
-            if (row_meta_cache_.size() < 4096)
-                row_meta_cache_[key] = rm;
+            row_meta_cache_.put(key, rm);
         }
         // else: leave unresolved — native parsing is cheap enough to just
         // retry next frame, and the background sweep will fill it in via
@@ -2949,61 +3025,99 @@ void App::ensure_visible_row_meta() {
 // No re-decode needed: current_pcm_ already holds everything decoded so
 // far (streaming decode may still be filling it in, hence the acquire
 // load of `available` rather than assuming it's complete).
+void App::waveform_worker_loop() {
+    for (;;) {
+        WaveformRequest req;
+        {
+            std::unique_lock<std::mutex> lk(waveform_req_mutex_);
+            waveform_cv_.wait(lk, [this]() { return waveform_worker_stop_ || waveform_has_pending_; });
+            if (waveform_worker_stop_) return;
+            req = std::move(waveform_pending_req_);
+            waveform_has_pending_ = false;
+        }
+        if (!req.pcm || req.epoch != waveform_epoch_.load(std::memory_order_acquire)) continue;
+        std::vector<float> snapshot = req.pcm->snapshot();
+        if (snapshot.empty()) continue;
+        if (req.epoch != waveform_epoch_.load(std::memory_order_acquire)) continue;
+        auto envelope = WaveformQuantizer::generate_high_res_envelope(snapshot, 4096, req.smooth);
+        publish_waveform_update(req.pcm, req.epoch, std::move(envelope), 1.0f);
+    }
+}
+
+void App::stop_waveform_worker() {
+    {
+        std::lock_guard<std::mutex> lk(waveform_req_mutex_);
+        waveform_worker_stop_ = true;
+        waveform_has_pending_ = false;
+        waveform_pending_req_.pcm.reset();
+        ++waveform_epoch_;
+    }
+    waveform_cv_.notify_all();
+    if (waveform_thread_.joinable()) waveform_thread_.join();
+}
+
 void App::recompute_waveform_for_current_track() {
-    if (!has_track_ || !current_pcm_) return;
+    if (!has_track_ || !current_pcm_ || shutting_down_.load(std::memory_order_acquire)) return;
     std::shared_ptr<StreamingPcm> pcm = current_pcm_;
     bool smooth = settings_.waveform_smooth;
-    // BUG FIX #5: increment epoch before spawning — any already-running
-    // waveform thread will see its own epoch is stale and discard its
-    // result instead of racing to overwrite pending_waveform_envelope_.
     int my_epoch = ++waveform_epoch_;
-    std::thread([this, pcm, smooth, my_epoch]() {
-        size_t n = pcm->available.load(std::memory_order_acquire);
-        if (n == 0) return;
-        std::vector<float> snapshot(pcm->data.begin(), pcm->data.begin() + static_cast<long>(n));
-        auto envelope = WaveformQuantizer::generate_high_res_envelope(snapshot, 4096, smooth);
-        publish_waveform_update(pcm, my_epoch, std::move(envelope), 1.0f);
-    }).detach();
+    {
+        std::lock_guard<std::mutex> lk(waveform_req_mutex_);
+        if (waveform_worker_stop_) return;
+        if (!waveform_thread_.joinable()) {
+            waveform_thread_ = std::thread(&App::waveform_worker_loop, this);
+        }
+        waveform_pending_req_ = WaveformRequest{std::move(pcm), smooth, my_epoch};
+        waveform_has_pending_ = true;
+    }
+    waveform_cv_.notify_one();
+}
+
+void App::stop_row_meta_resolver() {
+    std::lock_guard<std::mutex> lk(row_meta_lifecycle_mutex_);
+    row_meta_ctrl_.request_cancel();
+    if (row_meta_thread_.joinable()) row_meta_thread_.join();
+    row_meta_resolver_started_.store(false, std::memory_order_release);
 }
 
 void App::launch_row_meta_resolver() {
-    if (row_meta_resolver_started_.exchange(true)) return; // only ever runs once per app session
+    if (shutting_down_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lifecycle_lk(row_meta_lifecycle_mutex_);
+    if (row_meta_resolver_started_.exchange(true)) return;
     std::vector<fs::path> paths;
     paths.reserve(all_local_tracks_.size());
     {
         std::lock_guard<std::mutex> lk(row_meta_mutex_);
         for (const auto& t : all_local_tracks_) {
-            std::string key = t.path.string();
-            auto it = row_meta_cache_.find(key);
-            if (it != row_meta_cache_.end() && it->second.duration_sec > 0.0) continue;
+            RowMeta rm;
+            if (row_meta_cache_.peek(t.path.string(), rm) && rm.duration_sec > 0.0) continue;
             paths.push_back(t.path);
         }
     }
-    if (paths.empty()) return;
+    if (paths.empty()) {
+        row_meta_resolver_started_.store(false, std::memory_order_release);
+        return;
+    }
 
-    // Detached, not tracked-and-joined: a whole-library ffprobe sweep
-    // could take a while on a big collection, and joining it at shutdown
-    // would just trade one flavor of "blocked and can't do anything" for
-    // another. Same tradeoff already accepted for decode threads —
-    // worst case on quit is one orphaned ffprobe call, not a crash.
-    std::thread([this, paths]() {
-        for (auto& p : paths) {
+    row_meta_ctrl_.reset();
+    row_meta_thread_ = std::thread([this, paths = std::move(paths)]() {
+        for (const auto& p : paths) {
+            if (shutting_down_.load(std::memory_order_acquire) || row_meta_ctrl_.is_cancelled()) break;
             std::string key = p.string();
             {
                 std::lock_guard<std::mutex> lk(row_meta_mutex_);
-                auto it = row_meta_cache_.find(key);
-                if (it != row_meta_cache_.end() && it->second.duration_sec > 0.0) continue;
+                RowMeta existing;
+                if (row_meta_cache_.peek(key, existing) && existing.duration_sec > 0.0) continue;
             }
-            RowMeta rm = probe_row_meta(p); // ffprobe fallback — slow, but background-thread-only now
+            RowMeta rm = probe_row_meta(p, &row_meta_ctrl_);
+            if (shutting_down_.load(std::memory_order_acquire) || row_meta_ctrl_.is_cancelled()) break;
             std::lock_guard<std::mutex> lk(row_meta_mutex_);
-            if (row_meta_cache_.size() < 4096 || row_meta_cache_.count(key)) {
-                row_meta_cache_[key] = rm;
-                if (rm.duration_sec > 0.0 || !rm.artist.empty()) {
-                    quickstart_dirty_.store(true, std::memory_order_relaxed);
-                }
+            row_meta_cache_.put(key, rm);
+            if (rm.duration_sec > 0.0 || !rm.artist.empty()) {
+                quickstart_dirty_.store(true, std::memory_order_relaxed);
             }
         }
-    }).detach();
+    });
 }
 
 // ---------------------------------------------------------------------
@@ -3506,10 +3620,10 @@ std::vector<std::string> App::build_list_panel(int total_width, int height) cons
                 std::string artist = t.folder_artist;
                 {
                     std::lock_guard<std::mutex> lk(row_meta_mutex_);
-                    auto it = row_meta_cache_.find(t.path.string());
-                    if (it != row_meta_cache_.end()) {
-                        dur = it->second.duration_sec;
-                        if (!it->second.artist.empty()) artist = it->second.artist;
+                    RowMeta rm;
+                    if (row_meta_cache_.peek(t.path.string(), rm)) {
+                        dur = rm.duration_sec;
+                        if (!rm.artist.empty()) artist = rm.artist;
                     }
                 }
                 std::string t_idx = remap_glyphs(std::to_string(idx + 1), settings_);
@@ -4589,15 +4703,7 @@ int App::run() {
 
     // Signal shutdown and join all background/decode/device workers BEFORE
     // reading player state for the resume clip or tearing down miniaudio.
-    shutting_down_.store(true, std::memory_order_release);
-    startup_stop_.store(true, std::memory_order_relaxed);
-    ++handoff_gen_;
-    request_decode_cancel();
-    if (startup_scan_thread_.joinable()) startup_scan_thread_.join();
-    if (handoff_thread_.joinable()) handoff_thread_.join();
-    if (load_thread_.joinable()) load_thread_.join();
-    stop_decode_thread();
-    stop_device_worker();
+    shutdown_workers();
 
     // Cache up to 7s of upcoming audio before stopping the player so the next
     // session starts playing immediately from memory.
@@ -4607,7 +4713,10 @@ int App::run() {
         player_.stop();
     }
     term.restore();
-    save_settings(settings_);
+    if (settings_dirty_) {
+        save_settings(settings_);
+        settings_dirty_ = false;
+    }
     // Final snapshot on a clean quit -- same single-canonical-file
     // save_snapshot() the 30s autosave tick uses, just with the exact
     // position at the moment of quitting rather than up to 30s stale.

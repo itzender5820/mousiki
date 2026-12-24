@@ -139,6 +139,29 @@ private:
     std::string old_val_;
 };
 
+class EnvUnsetGuard {
+public:
+    explicit EnvUnsetGuard(const char* name) : name_(name) {
+        const char* old = std::getenv(name);
+        if (old) {
+            had_old_ = true;
+            old_val_ = old;
+        }
+        unsetenv(name);
+    }
+    ~EnvUnsetGuard() {
+        if (had_old_) setenv(name_.c_str(), old_val_.c_str(), 1);
+        else unsetenv(name_.c_str());
+    }
+    EnvUnsetGuard(const EnvUnsetGuard&) = delete;
+    EnvUnsetGuard& operator=(const EnvUnsetGuard&) = delete;
+
+private:
+    std::string name_;
+    bool had_old_ = false;
+    std::string old_val_;
+};
+
 inline void write_file(const fs::path& p, const std::string& content) {
     std::error_code ec;
     fs::create_directories(p.parent_path(), ec);

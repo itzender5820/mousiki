@@ -28,7 +28,7 @@ void Player::data_callback(ma_device* device, void* output, const void* /*input*
 
     for (ma_uint32 i = 0; i < frame_count; ++i) {
         long long idx = cur + static_cast<long long>(i);
-        out[i] = (idx >= 0 && static_cast<size_t>(idx) < avail) ? pcm.data[static_cast<size_t>(idx)] * gain : 0.0f;
+        out[i] = (idx >= 0 && static_cast<size_t>(idx) < avail) ? pcm.sample_at(static_cast<size_t>(idx)) * gain : 0.0f;
     }
 
     // Feed pre-gain PCM so volume/mute changes do not squash or kill the spectrum,
@@ -41,7 +41,7 @@ void Player::data_callback(ma_device* device, void* output, const void* /*input*
             for (ma_uint32 i = 0; i < n; ++i) {
                 long long idx = cur + static_cast<long long>(off + i);
                 raw[i] = (idx >= 0 && static_cast<size_t>(idx) < avail)
-                             ? pcm.data[static_cast<size_t>(idx)]
+                             ? pcm.sample_at(static_cast<size_t>(idx))
                              : 0.0f;
             }
             self->fft_sink_->push_samples(raw, n, self->sample_rate_);
@@ -92,7 +92,7 @@ bool Player::play(std::shared_ptr<StreamingPcm> pcm, double start_sec, int volum
     if (init_res != MA_SUCCESS) {
         pcm_.reset();
         ConsoleLog::instance().log_verbose(
-            std::string("audio: ma_device_init failed: ") + ma_result_description(init_res));
+            format_error(ErrorCode::AUD200, std::string("ma_device_init failed: ") + ma_result_description(init_res)));
         return false;
     }
     ma_result start_res = ma_device_start(&device_);
@@ -100,7 +100,7 @@ bool Player::play(std::shared_ptr<StreamingPcm> pcm, double start_sec, int volum
         ma_device_uninit(&device_);
         pcm_.reset();
         ConsoleLog::instance().log_verbose(
-            std::string("audio: ma_device_start failed: ") + ma_result_description(start_res));
+            format_error(ErrorCode::AUD200, std::string("ma_device_start failed: ") + ma_result_description(start_res)));
         return false;
     }
     ConsoleLog::instance().log_verbose(
@@ -121,7 +121,8 @@ void Player::seek_relative(double delta_sec) {
     // Clamp against reserved capacity (the eventual max), not the
     // currently-decoded amount — seeking a bit ahead of what's decoded
     // so far is fine, it just plays silence until decode catches up.
-    long long cap = static_cast<long long>(pcm_->data.capacity());
+    long long cap = static_cast<long long>(std::max(pcm_->available.load(std::memory_order_acquire),
+                                                    pcm_->capacity()));
     long long next = std::clamp<long long>(cur + delta_frames, 0, cap);
     cursor_frames_.store(next);
     if (next < cap) finished_.store(false);

@@ -54,7 +54,7 @@ public:
     bool finished() const { return finished_.load(); }
     // Synchronously clears a stale finished flag left over from the
     // previous track. play() itself resets this too, but play() now
-    // runs on a detached background thread (device init can genuinely
+    // runs on a joinable background worker thread (device init can genuinely
     // stall) — without this, there's a window where has_track_ is
     // already true for the NEW track but finished_ is still true from
     // the OLD one, and the main loop's "if (has_track_ && finished())
