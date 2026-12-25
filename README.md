@@ -164,3 +164,7 @@ Browse-mode keys are currently hardcoded in `src/app.cpp`; see [docs/KEYBINDINGS
 - **[libcurl](https://curl.se/libcurl/)** & **[zlib](https://zlib.net/)** — native HTTPS/HTTP lyrics fetching & KuGou KRC inflation
 - **[FFmpeg](https://ffmpeg.org/)** (`ffmpeg`/`ffprobe`) — fallback decoding and metadata probing
 - **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** — YouTube search, playlist enumeration, and audio retrieval
+
+## Star History
+
+[![Star History of itzender5820/mousiki](https://starhistory.link/itzender5820/mousiki.svg?theme=mono&style=synthwave)](https://starhistory.link/itzender5820/mousiki)
