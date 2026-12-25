@@ -167,4 +167,4 @@ Browse-mode keys are currently hardcoded in `src/app.cpp`; see [docs/KEYBINDINGS
 
 ## Star History
 
-[![Star History of itzender5820/mousiki](https://starhistory.link/itzender5820/mousiki.svg?theme=mono&style=synthwave)](https://starhistory.link/itzender5820/mousiki)
+[![Star History Chart](https://app.repohistory.com/api/svg?repo=Itzender5820/mousiki&type=Timeline&background=0D1117&color=62C3F8)](https://app.repohistory.com/star-history)
