@@ -7,7 +7,7 @@ Fast, lean C++17 terminal music player built around a native POSIX TUI with mini
 <div align="center">
 
 ![Language](https://img.shields.io/badge/Language-C%2B%2B17-blue?style=flat&logo=cplusplus)
-![license](https://img.shields.io/badge/license-Apache%202.0-blue?style=flat&logo=github)
+![license](https://img.shields.io/badge/license-Apache%202.0-yellowgreen?style=flat&logo=Apache)
 
 ![Linux](https://img.shields.io/badge/Linux-Tested-success?style=flat&logo=linux)
 ![MacOS](https://img.shields.io/badge/MacOS-Tested-success?style=flat&logo=apple)
