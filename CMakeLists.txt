@@ -1,3 +1,4 @@
+# Modified by Salman Basheer M S, 2026: native Windows support.
 cmake_minimum_required(VERSION 3.16)
 # Must precede project(): on Android/Termux the toolchain file otherwise
 # pre-populates CMAKE_BUILD_TYPE as RelWithDebInfo before our fallback runs.
@@ -108,7 +109,14 @@ target_link_libraries(mousiki PRIVATE CURL::libcurl)
 find_package(ZLIB REQUIRED)
 target_link_libraries(mousiki PRIVATE ZLIB::ZLIB)
 
-if(ANDROID)
+if(WIN32)
+  target_compile_definitions(mousiki PRIVATE MUISC_PLATFORM_WINDOWS=1 NOMINMAX WIN32_LEAN_AND_MEAN
+    _WIN32_WINNT=0x0A00 MA_ENABLE_ONLY_SPECIFIC_BACKENDS=1 MA_ENABLE_WASAPI=1)
+  target_link_libraries(mousiki PRIVATE ole32 winmm)
+  # UTF-8 code page + long paths, so non-English file names work.
+  enable_language(RC)
+  target_sources(mousiki PRIVATE "${CMAKE_SOURCE_DIR}/windows/mousiki.rc")
+elseif(ANDROID)
   target_compile_definitions(mousiki PRIVATE MUISC_PLATFORM_ANDROID=1 MA_ENABLE_ONLY_SPECIFIC_BACKENDS=1 MA_ENABLE_OPENSL=1)
   target_link_libraries(mousiki PRIVATE OpenSLES log android)
 elseif(APPLE)

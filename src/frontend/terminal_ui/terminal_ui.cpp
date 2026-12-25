@@ -1,3 +1,4 @@
+// Modified by Salman Basheer M S, 2026: native Windows support.
 #include "terminal_ui.h"
 #include "common/logging/console_log.h"
 #include "common/ligature_handling/indic_handler.h"
@@ -9,13 +10,18 @@
 #include <cstdint>
 #include <cwchar>
 #include <iostream>
+#ifdef _WIN32
+#include "common/win/terminal_win.h"
+#else
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
+#endif
 
 namespace muisc {
 
+#ifndef _WIN32
 static struct termios g_orig_termios;
 static volatile sig_atomic_t g_raw_active = 0;
 static volatile sig_atomic_t g_has_orig_termios = 0;
@@ -83,8 +89,31 @@ TerminalIO::TerminalIO() {
     std::cout << "\x1b[?1049h" << "\x1b[?25l" << std::flush; // enter alt-screen, hide cursor
 }
 
+#else
+TerminalIO::TerminalIO() {
+    raw_mode_active_ = winterm::enter_raw();
+    if (raw_mode_active_) std::cout << "\x1b[?1049h" << "\x1b[?25l" << std::flush;
+}
+#endif
+
 TerminalIO::~TerminalIO() { restore(); }
 
+#ifdef _WIN32
+void TerminalIO::restore() {
+    if (!raw_mode_active_) return;
+    std::cout << "\x1b[?25h" << "\x1b[?1049l" << std::flush;
+    winterm::leave_raw();
+    raw_mode_active_ = false;
+}
+
+void TerminalIO::reassert_raw_mode() {
+    if (raw_mode_active_) winterm::apply_raw();
+}
+
+static bool read_byte_timeout(unsigned char& out, int timeout_ms) {
+    return winterm::read_byte(out, timeout_ms);
+}
+#else
 void TerminalIO::restore() {
     if (raw_mode_active_) {
         tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
@@ -146,6 +175,8 @@ static bool read_byte_timeout(unsigned char& out, int timeout_ms) {
     } while (n < 0 && errno == EINTR);
     return n == 1;
 }
+
+#endif // _WIN32
 
 static int parse_escape_sequence(int& pending_key) {
     constexpr int kEscTimeoutMs = 15;
@@ -219,15 +250,30 @@ int TerminalIO::poll_key() {
         return k;
     }
     unsigned char c = 0;
+#ifdef _WIN32
+    if (!winterm::read_byte(c, 0)) return KEY_NONE;
+#else
     ssize_t n;
     do {
         n = read(STDIN_FILENO, &c, 1);
     } while (n < 0 && errno == EINTR);
     if (n != 1) return KEY_NONE;
+#endif
     if (c == '\x1b') return parse_escape_sequence(pending_key_);
     return c;
 }
 
+#ifdef _WIN32
+int TerminalIO::rows() const {
+    int r = 0, c = 0;
+    return winterm::size(r, c) ? r : 20;
+}
+
+int TerminalIO::cols() const {
+    int r = 0, c = 0;
+    return winterm::size(r, c) ? c : 40;
+}
+#else
 int TerminalIO::rows() const {
     struct winsize ws{};
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) return ws.ws_row;
@@ -261,10 +307,16 @@ int TerminalIO::cols() const {
     return 40;
 }
 
+#endif // _WIN32
+
 static int codepoint_width(uint32_t cp) {
     if (cp == 0) return 0;
     if (is_indic_codepoint(cp)) return indic_codepoint_width(cp);
+#ifdef _WIN32
+    int w = winterm::char_width(cp);
+#else
     int w = wcwidth(static_cast<wchar_t>(cp));
+#endif
     return w < 0 ? 0 : w;
 }
 // w

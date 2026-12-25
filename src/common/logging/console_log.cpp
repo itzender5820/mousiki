@@ -1,3 +1,4 @@
+// Modified by Salman Basheer M S, 2026: native Windows support.
 #include "console_log.h"
 #include "common/xdg_paths.h"
 #include <chrono>
@@ -7,6 +8,8 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+
+#include "common/win/win_compat.h"
 
 namespace muisc {
 

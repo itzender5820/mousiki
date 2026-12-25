@@ -1,3 +1,4 @@
+// Modified by Salman Basheer M S, 2026: native Windows support.
 #include "process_util.h"
 #include "common/logging/console_log.h"
 #include "common/xdg_paths.h"
@@ -7,20 +8,25 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
+#include <sstream>
+#ifdef _WIN32
+#include "common/win/process_win.h"
+#else
+#include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
-#include <sstream>
 #include <sys/wait.h>
 #include <unistd.h>
 
 extern char** environ;
+#endif
 
 namespace muisc {
 
 namespace fs = std::filesystem;
 
+#ifndef _WIN32
 void ProcessControl::request_cancel() {
     cancel.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lk(pid_mutex);
@@ -120,6 +126,8 @@ int reap_process_group(pid_t pid, bool cancel_now, ProcessControl* ctrl) {
     }
 }
 
+#endif // !_WIN32
+
 std::string shell_quote(const std::string& s) {
     std::string out = "'";
     for (char c : s) {
@@ -136,13 +144,30 @@ std::string ytdlp_binary() {
         if (env[0] != '\0' && fs::exists(env, ec)) return shell_quote(env);
     }
 
+#ifdef _WIN32
+    fs::path p = xdg_data_dir() / "bin" / "yt-dlp.exe";
+#else
     fs::path p = xdg_data_dir() / "bin" / "yt-dlp";
+#endif
     std::error_code ec;
     if (fs::exists(p, ec)) return shell_quote(p.string());
 
     return "yt-dlp";
 }
 
+#ifdef _WIN32
+ProcResult run_capture(const std::string& cmd, bool merge_stderr, ProcessControl* ctrl) {
+    ProcResult result;
+    std::string out;
+    result.exit_code = run_process_win(cmd, merge_stderr, ctrl,
+                                       [&](const char* d, size_t n) { out.append(d, n); });
+    result.cancelled = ctrl && ctrl->is_cancelled();
+    if (!result.cancelled) result.out = std::move(out);
+    ConsoleLog::instance().log_command(cmd, result.cancelled ? "(cancelled)" : result.out,
+                                       result.exit_code);
+    return result;
+}
+#else
 // Uses posix_spawnp() (safe from multithreaded processes) with stdin redirected
 // to /dev/null and POSIX_SPAWN_SETPGROUP so cancellation kills the entire
 // child process group (sh + ffprobe/ffmpeg/etc.).
@@ -241,5 +266,7 @@ ProcResult run_capture(const std::string& cmd, bool merge_stderr, ProcessControl
     ConsoleLog::instance().log_command(cmd, cancelled ? "(cancelled)" : result.out, result.exit_code);
     return result;
 }
+
+#endif // _WIN32
 
 } // namespace muisc

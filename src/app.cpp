@@ -1,3 +1,4 @@
+// Modified by Salman Basheer M S, 2026: native Windows support.
 #include "app.h"
 #include "common/logging/console_log.h"
 #include "frontend/terminal_ui/lyrics_renderer.h"
@@ -13,8 +14,12 @@
 #include <random>
 #include <sstream>
 #include <thread>
+#ifdef _WIN32
+#include "common/win/win_compat.h"
+#else
 #include <unistd.h>
 #include <sys/utsname.h>
+#endif
 
 #include <unordered_set>
 
@@ -234,7 +239,8 @@ std::string format_two_digit_idx(int one_based) {
 std::string canonical_dir_key(const fs::path& p) {
     std::error_code ec;
     fs::path c = fs::canonical(p, ec);
-    return ec ? p.lexically_normal().string() : c.string();
+    // generic_string(): always '/' separators, which the folder view splits on.
+    return ec ? p.lexically_normal().generic_string() : c.generic_string();
 }
 
 bool path_has_dir_prefix(const std::string& full_canon, const std::string& dir_canon, std::string& rel_out) {
@@ -4619,10 +4625,14 @@ int App::run() {
     {
         // Verbose-only startup facts -- "what the OS provided" at the
         // very start of the session, before anything else has run.
+#ifdef _WIN32
+        ConsoleLog::instance().log_verbose("os: Windows");
+#else
         struct utsname uts{};
         if (uname(&uts) == 0) {
             ConsoleLog::instance().log_verbose(std::string("os: ") + uts.sysname + " " + uts.release + " " + uts.machine);
         }
+#endif
         ConsoleLog::instance().log_verbose("home: " + std::string(std::getenv("HOME") ? std::getenv("HOME") : "(unset)"));
     }
 
