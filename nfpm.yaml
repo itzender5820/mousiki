@@ -21,7 +21,7 @@ contents:
       mode: 0644
 
   - src: ./config.example.json
-    dst: /usr/share/mousiki/config.example.json
+    dst: /usr/share/mousiki/config.example.toml
     file_info:
       mode: 0644
 
