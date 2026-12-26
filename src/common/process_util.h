@@ -1,3 +1,4 @@
+// Modified by Salman Basheer M S, 2026: native Windows support.
 #pragma once
 #include <atomic>
 #include <mutex>
@@ -14,7 +15,11 @@ namespace muisc {
 struct ProcessControl {
     std::atomic<bool> cancel{false};
     std::mutex pid_mutex;
+#ifdef _WIN32
+    void* job = nullptr; // Windows job object of the running child
+#else
     pid_t active_pid = -1;
+#endif
 
     void request_cancel();
     void reset() { cancel.store(false, std::memory_order_release); }
@@ -46,6 +51,8 @@ std::string ytdlp_binary();
 
 // Shared helper to terminate (SIGTERM -> bounded wait -> SIGKILL) and reap
 // a spawned child process group without PID-reuse races.
+#ifndef _WIN32
 int reap_process_group(pid_t pid, bool cancel_now, ProcessControl* ctrl);
+#endif
 
 } // namespace muisc

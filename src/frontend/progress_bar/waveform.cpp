@@ -1,3 +1,4 @@
+// Modified by Salman Basheer M S, 2026: native Windows support.
 #include "waveform.h"
 #include "common/error_codes.h"
 #include "common/process_util.h"
@@ -8,11 +9,16 @@
 #include <cmath>
 #include <csignal>
 #include <cstring>
+#ifdef _WIN32
+#include "common/win/process_win.h"
+#else
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char** environ;
+#endif
 
 extern char** environ;
 
@@ -294,6 +300,33 @@ static bool stream_decode_miniaudio(const fs::path& file_path, StreamingPcm& pcm
     return true;
 }
 
+#ifdef _WIN32
+static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPcm& pcm,
+                                          const std::function<void(const float*, size_t)>& on_chunk,
+                                          DecodeControl* control) {
+    std::string cmd = "ffmpeg -nostdin -v error -i " + shell_quote(file_path.string())
+                     + " -f f32le -ac 1 -ar 44100 -";
+    std::vector<char> pending;
+    int code = run_process_win(cmd, false, control, [&](const char* d, size_t n) {
+        pending.insert(pending.end(), d, d + n);
+        size_t count = pending.size() / sizeof(float);
+        if (count == 0) return;
+        std::vector<float> chunk(count);
+        std::memcpy(chunk.data(), pending.data(), count * sizeof(float));
+        pending.erase(pending.begin(), pending.begin() + count * sizeof(float));
+        pcm.append(chunk.data(), chunk.size());
+        if (on_chunk) on_chunk(chunk.data(), chunk.size());
+    });
+    bool cancelled = control && control->is_cancelled();
+    if (!cancelled && code != 0 && pcm.available.load() == 0) {
+        if (pcm.error_code.load(std::memory_order_relaxed) == ErrorCode::None) {
+            pcm.set_error(ErrorCode::DEC200, "could not decode (is ffmpeg installed?)");
+        }
+        pcm.decode_failed.store(true);
+    }
+    pcm.decode_done.store(true);
+}
+#else
 static int wait_and_reap_child(pid_t pid, bool cancelled, DecodeControl* control) {
     return reap_process_group(pid, cancelled, control);
 }
@@ -418,6 +451,8 @@ static void stream_decode_ffmpeg_fallback(const fs::path& file_path, StreamingPc
     }
     pcm.decode_done.store(true);
 }
+
+#endif // _WIN32
 
 void stream_decode_ffmpeg(const fs::path& file_path, StreamingPcm& pcm,
                            const std::function<void(const float*, size_t)>& on_chunk,

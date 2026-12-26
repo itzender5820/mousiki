@@ -1,0 +1,10 @@
+MOUSIKI FOR WINDOWS
+
+1. Right-click the zip file and choose "Extract All".
+2. Open the new folder and double-click "Install".
+   If Windows says "Windows protected your PC", click "More info", then "Run anyway".
+3. Wait for "Done!", then open Mousiki from your desktop.
+
+Put your songs in your Music folder.
+Press ?  to see the keys.   Press /  to search.   Type /s:song name  to search online.
+Press q  to quit.

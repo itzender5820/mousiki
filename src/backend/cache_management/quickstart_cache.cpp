@@ -1,3 +1,4 @@
+// Modified by Salman Basheer M S, 2026: native Windows support.
 #include "quickstart_cache.h"
 #include "common/error_codes.h"
 #include "common/xdg_paths.h"
@@ -197,7 +198,7 @@ fs::path quickstart_cache_path() {
 
 bool stat_file_sig(const fs::path& path, uint64_t& size_out, int64_t& mtime_out) {
     struct stat st{};
-    if (::stat(path.c_str(), &st) != 0) {
+    if (::stat(path.string().c_str(), &st) != 0) {
         return false;
     }
     if (!S_ISREG(st.st_mode)) {

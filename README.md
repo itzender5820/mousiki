@@ -68,6 +68,12 @@ See [KNOWN-ISSUES.md](KNOWN-ISSUES.md) for the full list of current limitations 
 | Submodule Status | `submodules/lyrics_pot/` is planned and **not present or linked** in this checkout |
 | Target OS Policy | POSIX-only (`CONTRIBUTING.md`: Linux, Android/Termux, macOS; OpenBSD untested) |
 
+## Windows (unofficial)
+
+This fork runs natively on Windows. See [windows/INSTALL.md](windows/INSTALL.md) for the easy installer and build steps.
+
+---
+
 ## Quick Build
 
 **Build deps:** `cmake >= 3.16`, C++17/C compiler (`clang`/`clang++` or `gcc`/`g++`), `Threads`, `libcurl` dev headers, `zlib` dev headers.  
