@@ -218,8 +218,8 @@ jobs:
             if [ -f "\${srcdir}/unpacked/usr/share/licenses/mousiki/LICENSE" ]; then
               install -Dm644 "\${srcdir}/unpacked/usr/share/licenses/mousiki/LICENSE" "\${pkgdir}/usr/share/licenses/\${pkgname}/LICENSE"
             fi
-            if [ -f "\${srcdir}/unpacked/usr/share/mousiki/config.example.json" ]; then
-              install -Dm644 "\${srcdir}/unpacked/usr/share/mousiki/config.example.json" "\${pkgdir}/usr/share/mousiki/config.example.json"
+            if [ -f "\${srcdir}/unpacked/usr/share/mousiki/config.example.toml" ]; then
+              install -Dm644 "\${srcdir}/unpacked/usr/share/mousiki/config.example,toml" "\${pkgdir}/usr/share/mousiki/config.example.toml"
             fi
           }
           EOF
