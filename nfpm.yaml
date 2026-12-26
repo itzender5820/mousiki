@@ -1,0 +1,48 @@
+name: "mousiki"
+arch: "${NFPM_ARCH}"
+platform: "linux"
+version: "${VERSION}"
+section: "sound"
+priority: "optional"
+maintainer: "Ender <itzender5820@users.noreply.github.com>"
+description: "Fast, customizable TUI music player"
+homepage: "https://github.com/itzender5820/mousiki"
+license: "Apache-2.0"
+
+contents:
+  - src: ./build/mousiki
+    dst: /usr/bin/mousiki
+    file_info:
+      mode: 0755
+
+  - src: ./LICENSE
+    dst: /usr/share/licenses/mousiki/LICENSE
+    file_info:
+      mode: 0644
+
+  - src: ./config.example.json
+    dst: /usr/share/mousiki/config.example.json
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - libc6
+      - libstdc++6
+      - libcurl4
+      - zlib1g
+
+  rpm:
+    depends:
+      - glibc
+      - libstdc++
+      - libcurl
+      - zlib
+
+  archlinux:
+    depends:
+      - glibc
+      - gcc-libs
+      - curl
+      - zlib
